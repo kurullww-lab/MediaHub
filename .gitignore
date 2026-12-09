@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+.env
+*.session
+*.session-journal
+data/*.sqlite
+data/*.sqlite3
+data/*.db
+data/*-wal
+data/*-shm
+backups/

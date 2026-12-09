@@ -1,0 +1,357 @@
+import sqlite3
+from pathlib import Path
+
+from .config import settings
+
+
+def connect():
+    db_file = Path(settings.database_path)
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_file), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA journal_mode = WAL")
+    return conn
+
+
+def init_db():
+    with connect() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS drafts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            module TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            source_url TEXT,
+            category TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            published_at TEXT,
+            ai_status TEXT NOT NULL DEFAULT 'unknown',
+            photo_file_id TEXT,
+            moderation_status TEXT NOT NULL DEFAULT 'unchecked',
+            moderation_reason TEXT,
+            moderation_checked_at TEXT,
+            content_fingerprint TEXT
+        )""")
+
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(drafts)").fetchall()
+        }
+        migrations = {
+            "ai_status": "TEXT NOT NULL DEFAULT 'unknown'",
+            "photo_file_id": "TEXT",
+            "moderation_status": "TEXT NOT NULL DEFAULT 'unchecked'",
+            "moderation_reason": "TEXT",
+            "moderation_checked_at": "TEXT",
+            "content_fingerprint": "TEXT",
+        }
+        for name, definition in migrations.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE drafts ADD COLUMN {name} {definition}")
+
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_drafts_fingerprint_created "
+            "ON drafts(content_fingerprint, created_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_drafts_status_created "
+            "ON drafts(status, created_at)"
+        )
+
+        conn.execute("""CREATE TABLE IF NOT EXISTS seen_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT UNIQUE NOT NULL,
+            seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+
+        conn.execute("""CREATE TABLE IF NOT EXISTS seen_fingerprints (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fingerprint TEXT UNIQUE NOT NULL,
+            sample_title TEXT,
+            seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+
+
+def add_draft(
+    module,
+    title,
+    body,
+    source_url="",
+    category="",
+    ai_status="unknown",
+    content_fingerprint=None,
+):
+    with connect() as conn:
+        cur = conn.execute(
+            """INSERT INTO drafts
+            (module, title, body, source_url, category, ai_status, content_fingerprint)
+            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                module,
+                title,
+                body,
+                source_url,
+                category,
+                ai_status,
+                content_fingerprint,
+            ),
+        )
+        return cur.lastrowid
+
+
+def list_pending(limit=10):
+    with connect() as conn:
+        return conn.execute(
+            """SELECT * FROM drafts
+            WHERE status='pending'
+            ORDER BY id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+
+
+def get_queue_summary():
+    """Returns summary counts for the news queue and published items."""
+    with connect() as conn:
+        row = conn.execute("""
+            SELECT
+                COUNT(*) AS total_drafts,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN status = 'pending' AND moderation_status = 'green' THEN 1 ELSE 0 END) AS checked_green_count,
+                SUM(CASE WHEN status = 'pending' AND moderation_status = 'yellow' THEN 1 ELSE 0 END) AS pending_yellow_count,
+                SUM(CASE WHEN status = 'pending' AND moderation_status IN ('unchecked', 'error', 'red') THEN 1 ELSE 0 END) AS needs_check_count,
+                SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) AS published_count,
+                SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected_count
+            FROM drafts
+        """).fetchone()
+
+        return {
+            "total_drafts": row["total_drafts"] or 0,
+            "pending": row["pending_count"] or 0,
+            "checked_green": row["checked_green_count"] or 0,
+            "pending_yellow": row["pending_yellow_count"] or 0,
+            "needs_check": row["needs_check_count"] or 0,
+            "published": row["published_count"] or 0,
+            "rejected": row["rejected_count"] or 0,
+        }
+
+
+def get_daily_stats(days_back=0):
+    """Returns counts for drafts created, published, and rejected on a given day offset."""
+    offset_days = max(0, int(days_back))
+    modifier = f"-{offset_days} days"
+    with connect() as conn:
+        date_row = conn.execute(
+            "SELECT date('now', ?) AS target_date", (modifier,)
+        ).fetchone()
+        target_date = date_row["target_date"]
+
+        created_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS processed_total,
+                SUM(CASE WHEN ai_status = 'gemini' THEN 1 ELSE 0 END) AS ai_gemini,
+                SUM(CASE WHEN ai_status = 'manual' THEN 1 ELSE 0 END) AS ai_manual,
+                SUM(CASE WHEN moderation_status = 'green' THEN 1 ELSE 0 END) AS mod_green,
+                SUM(CASE WHEN moderation_status = 'yellow' THEN 1 ELSE 0 END) AS mod_yellow,
+                SUM(CASE WHEN moderation_status = 'red' THEN 1 ELSE 0 END) AS mod_red
+            FROM drafts
+            WHERE date(created_at) = ?
+            """,
+            (target_date,),
+        ).fetchone()
+
+        published_count = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM drafts
+            WHERE status = 'published'
+              AND date(COALESCE(published_at, created_at)) = ?
+            """,
+            (target_date,),
+        ).fetchone()["cnt"]
+
+        rejected_count = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM drafts
+            WHERE status = 'rejected'
+              AND date(created_at) = ?
+            """,
+            (target_date,),
+        ).fetchone()["cnt"]
+
+        pending_created_today = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM drafts
+            WHERE status = 'pending'
+              AND date(created_at) = ?
+            """,
+            (target_date,),
+        ).fetchone()["cnt"]
+
+        return {
+            "date": target_date,
+            "processed": created_row["processed_total"] or 0,
+            "published": published_count or 0,
+            "rejected": rejected_count or 0,
+            "pending_today": pending_created_today or 0,
+            "ai_gemini": created_row["ai_gemini"] or 0,
+            "ai_manual": created_row["ai_manual"] or 0,
+            "mod_green": created_row["mod_green"] or 0,
+            "mod_yellow": created_row["mod_yellow"] or 0,
+            "mod_red": created_row["mod_red"] or 0,
+        }
+
+
+def latest_draft_id():
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS last_id FROM drafts"
+        ).fetchone()
+        return row["last_id"]
+
+
+def list_drafts_after(draft_id):
+    with connect() as conn:
+        return conn.execute(
+            """SELECT * FROM drafts
+            WHERE id > ? AND status='pending'
+            ORDER BY id ASC""",
+            (draft_id,),
+        ).fetchall()
+
+
+def get_draft(draft_id):
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM drafts WHERE id=?", (draft_id,)
+        ).fetchone()
+
+
+def update_draft_fields(draft_id, title, body, source_url=""):
+    """Updates title, body, and source_url and invalidates the previous moderation result."""
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET title=?, body=?, source_url=?, moderation_status='unchecked',
+                moderation_reason=NULL, moderation_checked_at=NULL
+            WHERE id=? AND status='pending'""",
+            (title, body, source_url, draft_id),
+        )
+        return cur.rowcount > 0
+
+
+def update_draft(draft_id, title, body):
+    """Updates text and invalidates the previous moderation result."""
+    item = get_draft(draft_id)
+    current_source = item["source_url"] if item else ""
+    return update_draft_fields(draft_id, title, body, current_source)
+
+
+def set_draft_photo(draft_id, photo_file_id):
+    """Saves a photo and invalidates the previous moderation result."""
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET photo_file_id=?, moderation_status='unchecked',
+                moderation_reason=NULL, moderation_checked_at=NULL
+            WHERE id=? AND status='pending'""",
+            (photo_file_id, draft_id),
+        )
+        return cur.rowcount > 0
+
+
+def remove_draft_photo(draft_id):
+    """Removes a photo and invalidates the previous moderation result."""
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET photo_file_id=NULL, moderation_status='unchecked',
+                moderation_reason=NULL, moderation_checked_at=NULL
+            WHERE id=? AND status='pending'""",
+            (draft_id,),
+        )
+        return cur.rowcount > 0
+
+
+def set_moderation_result(draft_id, status, reason):
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET moderation_status=?, moderation_reason=?,
+                moderation_checked_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='pending'""",
+            (status, reason, draft_id),
+        )
+        return cur.rowcount > 0
+
+
+def set_status(draft_id, status):
+    with connect() as conn:
+        if status == "published":
+            conn.execute(
+                """UPDATE drafts
+                SET status=?, published_at=CURRENT_TIMESTAMP
+                WHERE id=?""",
+                (status, draft_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE drafts SET status=? WHERE id=?",
+                (status, draft_id),
+            )
+
+
+def url_seen(url):
+    with connect() as conn:
+        return (
+            conn.execute(
+                "SELECT 1 FROM seen_items WHERE url=?", (url,)
+            ).fetchone()
+            is not None
+        )
+
+
+def mark_url_seen(url):
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO seen_items(url) VALUES(?)", (url,)
+        )
+
+
+def fingerprint_seen(fingerprint, hours=48):
+    if not fingerprint:
+        return False
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT 1 FROM seen_fingerprints
+            WHERE fingerprint=?
+              AND datetime(seen_at) >= datetime('now', ?)""",
+            (fingerprint, f"-{int(hours)} hours"),
+        ).fetchone()
+        if row is not None:
+            return True
+
+        draft_row = conn.execute(
+            """SELECT 1 FROM drafts
+            WHERE content_fingerprint=?
+              AND datetime(created_at) >= datetime('now', ?)""",
+            (fingerprint, f"-{int(hours)} hours"),
+        ).fetchone()
+        return draft_row is not None
+
+
+def mark_fingerprint_seen(fingerprint, sample_title=""):
+    if not fingerprint:
+        return
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO seen_fingerprints(fingerprint, sample_title, seen_at)
+            VALUES(?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(fingerprint) DO UPDATE SET
+                seen_at=CURRENT_TIMESTAMP,
+                sample_title=COALESCE(NULLIF(excluded.sample_title, ''), seen_fingerprints.sample_title)""",
+            (fingerprint, sample_title[:250]),
+        )

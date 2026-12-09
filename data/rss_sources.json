@@ -1,0 +1,14 @@
+[
+  {
+    "name": "BBC World",
+    "url": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "category": "Мир",
+    "enabled": true
+  },
+  {
+    "name": "NASA News",
+    "url": "https://www.nasa.gov/feed/",
+    "category": "Наука",
+    "enabled": true
+  }
+]
