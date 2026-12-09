@@ -2,6 +2,7 @@ import asyncio
 import re
 from html import escape
 from io import BytesIO
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramNetworkError
@@ -14,6 +15,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    FSInputFile,
     Message,
 )
 
@@ -52,6 +54,19 @@ class EditDraft(StatesGroup):
 
 def is_admin(user_id):
     return settings.admin_user_id != 0 and user_id == settings.admin_user_id
+
+
+def has_draft_photo(item):
+    return bool(item["photo_file_id"] or item["photo_path"])
+
+
+def draft_photo_input(item):
+    if item["photo_file_id"]:
+        return item["photo_file_id"]
+    photo_path = item["photo_path"]
+    if photo_path and Path(photo_path).is_file():
+        return FSInputFile(photo_path)
+    raise FileNotFoundError("Файл фотографии черновика не найден.")
 
 
 def markdown_to_html(text):
@@ -221,7 +236,7 @@ def photo_cancel_keyboard():
 def draft_message(item):
     photo_status = (
         "📷 Фотография прикреплена"
-        if item["photo_file_id"]
+        if has_draft_photo(item)
         else "📷 Без фотографии"
     )
 
@@ -283,7 +298,7 @@ async def show_pending(message):
         await message.answer(
             draft_message(item),
             reply_markup=review_keyboard(
-                item["id"], bool(item["photo_file_id"]), item["moderation_status"], item["module"]
+                item["id"], has_draft_photo(item), item["moderation_status"], item["module"]
             ),
             disable_web_page_preview=True,
             parse_mode="HTML",
@@ -326,7 +341,7 @@ async def collect_and_notify(bot):
                     chat_id=settings.admin_user_id,
                     text=draft_message(item),
                     reply_markup=review_keyboard(
-                        item["id"], bool(item["photo_file_id"]), item["moderation_status"], item["module"]
+                        item["id"], has_draft_photo(item), item["moderation_status"], item["module"]
                     ),
                     disable_web_page_preview=True,
                     parse_mode="HTML",
@@ -591,7 +606,7 @@ async def save_edit(callback: CallbackQuery, state: FSMContext):
         await callback.message.edit_text(
             "<b>Изменённый черновик:</b>\n\n" + draft_message(item),
             reply_markup=review_keyboard(
-                draft_id, bool(item["photo_file_id"]), item["moderation_status"], item["module"]
+                draft_id, has_draft_photo(item), item["moderation_status"], item["module"]
             ),
             disable_web_page_preview=True,
             parse_mode="HTML",
@@ -657,8 +672,14 @@ async def receive_photo(message: Message, state: FSMContext):
         await message.answer("Этот черновик уже обработан.")
         return
 
+    old_photo_path = item["photo_path"]
     photo_file_id = message.photo[-1].file_id
     saved = await asyncio.to_thread(set_draft_photo, draft_id, photo_file_id)
+    if saved and old_photo_path:
+        try:
+            Path(old_photo_path).unlink(missing_ok=True)
+        except OSError as error:
+            print(f"Не удалось удалить прежний файл фото {old_photo_path}: {error}")
     await state.clear()
 
     if not saved:
@@ -703,7 +724,7 @@ async def cancel_photo(callback: CallbackQuery, state: FSMContext):
             await callback.message.answer(
                 "Добавление фото отменено.",
                 reply_markup=review_keyboard(
-                    draft_id, bool(item["photo_file_id"]), item["moderation_status"], item["module"]
+                    draft_id, has_draft_photo(item), item["moderation_status"], item["module"]
                 ),
             )
         else:
@@ -727,15 +748,22 @@ async def remove_photo(callback: CallbackQuery):
         await callback.answer("Черновик уже обработан.", show_alert=True)
         return
 
-    if not item["photo_file_id"]:
+    if not has_draft_photo(item):
         await callback.answer("У черновика нет фотографии.")
         return
 
+    old_photo_path = item["photo_path"]
     removed = await asyncio.to_thread(remove_draft_photo, draft_id)
 
     if not removed:
         await callback.answer("Не удалось удалить фото.", show_alert=True)
         return
+
+    if old_photo_path:
+        try:
+            Path(old_photo_path).unlink(missing_ok=True)
+        except OSError as error:
+            print(f"Не удалось удалить файл фото {old_photo_path}: {error}")
 
     item = await asyncio.to_thread(get_draft, draft_id)
 
@@ -751,8 +779,14 @@ async def remove_photo(callback: CallbackQuery):
     await callback.answer("Фото удалено")
 
 
-async def _get_photo_bytes(bot, photo_file_id):
-    telegram_file = await bot.get_file(photo_file_id)
+async def _get_photo_bytes(bot, item):
+    if item["photo_path"]:
+        photo_path = Path(item["photo_path"])
+        if not photo_path.is_file():
+            raise FileNotFoundError("Файл фотографии черновика не найден.")
+        return await asyncio.to_thread(photo_path.read_bytes)
+
+    telegram_file = await bot.get_file(item["photo_file_id"])
     buffer = BytesIO()
     await bot.download_file(telegram_file.file_path, destination=buffer)
     return buffer.getvalue()
@@ -761,8 +795,8 @@ async def _get_photo_bytes(bot, photo_file_id):
 async def _run_moderation(item, bot):
     try:
         photo_bytes = None
-        if item["photo_file_id"]:
-            photo_bytes = await _get_photo_bytes(bot, item["photo_file_id"])
+        if has_draft_photo(item):
+            photo_bytes = await _get_photo_bytes(bot, item)
         status, reason = await asyncio.to_thread(
             moderate_content, item["title"], item["body"], photo_bytes
         )
@@ -791,7 +825,7 @@ async def moderate_draft_callback(callback: CallbackQuery, bot: Bot):
     await callback.message.answer(
         "<b>Результат модерации</b>\n\n" + draft_message(item),
         reply_markup=review_keyboard(
-            draft_id, bool(item["photo_file_id"]), item["moderation_status"], item["module"]
+            draft_id, has_draft_photo(item), item["moderation_status"], item["module"]
         ),
         disable_web_page_preview=True,
         parse_mode="HTML",
@@ -839,17 +873,17 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
         return
 
     post_text = format_news(item["title"], item["body"])
-    if not item["photo_file_id"] and len(post_text) > 4096:
+    if not has_draft_photo(item) and len(post_text) > 4096:
         await callback.answer("Текст длиннее лимита Telegram (4096 символов). Сократи его перед публикацией.", show_alert=True)
         return
 
     try:
-        if item["photo_file_id"]:
+        if has_draft_photo(item):
             caption = make_photo_caption(item["title"], item["body"])
             if caption is None:
                 await callback.answer("Не удалось уместить заголовок и целое предложение в лимит подписи Telegram. Сократи текст.", show_alert=True)
                 return
-            await bot.send_photo(chat_id=target, photo=item["photo_file_id"], caption=caption, parse_mode="HTML")
+            await bot.send_photo(chat_id=target, photo=draft_photo_input(item), caption=caption, parse_mode="HTML")
         else:
             await bot.send_message(
                 chat_id=target,
@@ -889,7 +923,7 @@ async def preview_draft(callback: CallbackQuery, bot: Bot):
     post_text = format_news(item["title"], item["body"])
 
     try:
-        if item["photo_file_id"]:
+        if has_draft_photo(item):
             caption = make_photo_caption(item["title"], item["body"])
             if caption is None:
                 await callback.answer(
@@ -899,7 +933,7 @@ async def preview_draft(callback: CallbackQuery, bot: Bot):
                 return
             await bot.send_photo(
                 chat_id=callback.from_user.id,
-                photo=item["photo_file_id"],
+                photo=draft_photo_input(item),
                 caption=caption,
                 parse_mode="HTML",
             )

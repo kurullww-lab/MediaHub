@@ -28,6 +28,7 @@ def init_db():
             published_at TEXT,
             ai_status TEXT NOT NULL DEFAULT 'unknown',
             photo_file_id TEXT,
+            photo_path TEXT,
             moderation_status TEXT NOT NULL DEFAULT 'unchecked',
             moderation_reason TEXT,
             moderation_checked_at TEXT,
@@ -41,6 +42,7 @@ def init_db():
         migrations = {
             "ai_status": "TEXT NOT NULL DEFAULT 'unknown'",
             "photo_file_id": "TEXT",
+            "photo_path": "TEXT",
             "moderation_status": "TEXT NOT NULL DEFAULT 'unchecked'",
             "moderation_reason": "TEXT",
             "moderation_checked_at": "TEXT",
@@ -81,12 +83,14 @@ def add_draft(
     category="",
     ai_status="unknown",
     content_fingerprint=None,
+    photo_path=None,
 ):
     with connect() as conn:
         cur = conn.execute(
             """INSERT INTO drafts
-            (module, title, body, source_url, category, ai_status, content_fingerprint)
-            VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (module, title, body, source_url, category, ai_status,
+             content_fingerprint, photo_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 module,
                 title,
@@ -95,6 +99,7 @@ def add_draft(
                 category,
                 ai_status,
                 content_fingerprint,
+                photo_path,
             ),
         )
         return cur.lastrowid
@@ -251,11 +256,11 @@ def update_draft(draft_id, title, body):
 
 
 def set_draft_photo(draft_id, photo_file_id):
-    """Saves a photo and invalidates the previous moderation result."""
+    """Saves a Bot API photo and invalidates the previous moderation result."""
     with connect() as conn:
         cur = conn.execute(
             """UPDATE drafts
-            SET photo_file_id=?, moderation_status='unchecked',
+            SET photo_file_id=?, photo_path=NULL, moderation_status='unchecked',
                 moderation_reason=NULL, moderation_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (photo_file_id, draft_id),
@@ -264,11 +269,11 @@ def set_draft_photo(draft_id, photo_file_id):
 
 
 def remove_draft_photo(draft_id):
-    """Removes a photo and invalidates the previous moderation result."""
+    """Removes either a Bot API photo or a locally stored source photo."""
     with connect() as conn:
         cur = conn.execute(
             """UPDATE drafts
-            SET photo_file_id=NULL, moderation_status='unchecked',
+            SET photo_file_id=NULL, photo_path=NULL, moderation_status='unchecked',
                 moderation_reason=NULL, moderation_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (draft_id,),

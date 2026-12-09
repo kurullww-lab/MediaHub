@@ -42,6 +42,8 @@ async def collect_telegram_news():
 
     session_path = Path(settings.telegram_session_path)
     session_path.parent.mkdir(parents=True, exist_ok=True)
+    media_dir = Path(settings.database_path).parent / "media" / "telegram"
+    media_dir.mkdir(parents=True, exist_ok=True)
 
     client = TelegramClient(str(session_path), int(api_id), api_hash)
     created = 0
@@ -60,7 +62,9 @@ async def collect_telegram_news():
 
                 async for message in client.iter_messages(entity, limit=MESSAGES_LIMIT):
                     original_body = (message.message or "").strip()
-                    if not original_body:
+                    photo_only_post = not original_body and bool(message.photo)
+                    has_source_photo = bool(message.photo)
+                    if not original_body and not has_source_photo:
                         continue
 
                     raw_url = f"https://t.me/{channel}/{message.id}"
@@ -68,16 +72,13 @@ async def collect_telegram_news():
                     if url_seen(raw_url) or (norm_url and url_seen(norm_url)):
                         continue
 
-                    lines = [
-                        line.strip()
-                        for line in original_body.splitlines()
-                        if line.strip()
-                    ]
-                    original_title = (
-                        lines[0][:180]
-                        if lines
-                        else f"Публикация из @{channel}"
-                    )
+                    lines = [line.strip() for line in original_body.splitlines() if line.strip()]
+                    original_title = lines[0][:180] if lines else f"Публикация из @{channel}"
+                    if photo_only_post:
+                        original_body = (
+                            f"В исходной публикации @{channel} есть фотография, "
+                            "но нет текста. Добавь описание вручную перед публикацией."
+                        )
 
                     fingerprint = build_fingerprint(original_title, original_body)
                     if fingerprint_seen(fingerprint):
@@ -86,25 +87,38 @@ async def collect_telegram_news():
                             mark_url_seen(norm_url)
                         continue
 
-                    try:
-                        new_title, new_body = await asyncio.to_thread(
-                            rewrite_news,
-                            title=original_title,
-                            body=original_body[:10000],
-                            category=category,
-                            source_url=raw_url,
-                        )
-                        ai_status = "gemini"
+                    photo_path = None
+                    if has_source_photo:
+                        target_photo = media_dir / f"{channel}_{message.id}.jpg"
+                        try:
+                            downloaded = await client.download_media(message, file=str(target_photo))
+                            if downloaded:
+                                photo_path = str(Path(downloaded).resolve())
+                            else:
+                                print(f"Не удалось скачать фото из {raw_url}")
+                        except Exception as error:
+                            print(f"Ошибка скачивания фото {raw_url}: {type(error).__name__}: {str(error)[:200]}")
 
-                    except Exception as error:
-                        print(
-                            f"ИИ-редактура не выполнена для {raw_url}: "
-                            f"{type(error).__name__}: {str(error)[:200]}"
-                        )
-                        new_title = (
-                            f"⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА: "
-                            f"{original_title}"
-                        )
+                    if not photo_only_post:
+                        try:
+                            new_title, new_body = await asyncio.to_thread(
+                                rewrite_news,
+                                title=original_title,
+                                body=original_body[:10000],
+                                category=category,
+                                source_url=raw_url,
+                            )
+                            ai_status = "gemini"
+                        except Exception as error:
+                            print(
+                                f"ИИ-редактура не выполнена для {raw_url}: "
+                                f"{type(error).__name__}: {str(error)[:200]}"
+                            )
+                            new_title = f"⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА: {original_title}"
+                            new_body = original_body[:3500]
+                            ai_status = "manual"
+                    else:
+                        new_title = original_title
                         new_body = original_body[:3500]
                         ai_status = "manual"
 
@@ -113,6 +127,8 @@ async def collect_telegram_news():
                         mark_url_seen(raw_url)
                         if norm_url and norm_url != raw_url:
                             mark_url_seen(norm_url)
+                        if photo_path:
+                            Path(photo_path).unlink(missing_ok=True)
                         continue
 
                     await asyncio.to_thread(
@@ -124,6 +140,7 @@ async def collect_telegram_news():
                         category,
                         ai_status=ai_status,
                         content_fingerprint=final_fingerprint,
+                        photo_path=photo_path,
                     )
 
                     await asyncio.to_thread(mark_url_seen, raw_url)
