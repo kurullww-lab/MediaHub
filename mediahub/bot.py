@@ -27,8 +27,9 @@ from .db import (
     latest_draft_id,
     list_drafts_after,
     list_pending,
-    remove_draft_photo,
+    remove_draft_media,
     set_draft_photo,
+    set_draft_video,
     set_moderation_result,
     set_status,
     update_draft_fields,
@@ -45,11 +46,17 @@ COLLECT_INTERVAL = 180
 MAX_NOTIFICATIONS_PER_RUN = 25
 collect_lock = asyncio.Lock()
 
+CHANNEL_SIGNATURE = "⚡️ Будь в курсе событий!\n👉 https://t.me/srocno_newz"
+CHANNEL_SIGNATURE_HTML = (
+    '⚡️ Будь в курсе событий!\n'
+    '👉 <a href="https://t.me/srocno_newz">https://t.me/srocno_newz</a>'
+)
+
 
 class EditDraft(StatesGroup):
     waiting_value = State()
     confirming = State()
-    waiting_photo = State()
+    waiting_media = State()
 
 
 def is_admin(user_id):
@@ -60,13 +67,24 @@ def has_draft_photo(item):
     return bool(item["photo_file_id"] or item["photo_path"])
 
 
-def draft_photo_input(item):
+def has_draft_video(item):
+    return bool(item["video_file_id"] or item["video_path"])
+
+
+def has_draft_media(item):
+    return has_draft_photo(item) or has_draft_video(item)
+
+
+def draft_media_input(item):
     if item["photo_file_id"]:
-        return item["photo_file_id"]
-    photo_path = item["photo_path"]
-    if photo_path and Path(photo_path).is_file():
-        return FSInputFile(photo_path)
-    raise FileNotFoundError("Файл фотографии черновика не найден.")
+        return item["photo_file_id"], "photo"
+    if item["video_file_id"]:
+        return item["video_file_id"], "video"
+    if item["photo_path"] and Path(item["photo_path"]).is_file():
+        return FSInputFile(item["photo_path"]), "photo"
+    if item["video_path"] and Path(item["video_path"]).is_file():
+        return FSInputFile(item["video_path"]), "video"
+    raise FileNotFoundError("Файл медиа черновика не найден.")
 
 
 def markdown_to_html(text):
@@ -95,12 +113,19 @@ def markdown_to_html(text):
     return "".join(result)
 
 
-def format_news(title, body):
-    return f"<b>{escape(title)}</b>\n\n{markdown_to_html(body)}"
+def _append_signature(title_html, body_html, module):
+    if module == "news":
+        return f"{title_html}\n\n{body_html}\n\n{CHANNEL_SIGNATURE_HTML}"
+    return f"{title_html}\n\n{body_html}"
+
+
+def format_news(title, body, module="news"):
+    title_html = f"<b>{escape(title)}</b>"
+    body_html = markdown_to_html(body)
+    return _append_signature(title_html, body_html, module)
 
 
 def telegram_text_length(value):
-    # Telegram counts UTF-16 code units, so emoji can take two units.
     return len(value.encode("utf-16-le")) // 2
 
 
@@ -116,21 +141,32 @@ def truncate_telegram_text(value, max_units):
     return "".join(result)
 
 
-def make_photo_caption(title, body, limit=1024):
-    """Build one compact photo caption without source links; shorten only at sentence ends."""
+def make_media_caption(title, body, module="news", limit=1024):
+    """Build one compact media caption with the channel signature; shorten at sentence ends."""
     title_plain = (title or "").strip()
     body_plain = re.sub(r"\*\*(.*?)\*\*", r"\1", body or "", flags=re.DOTALL).strip()
 
-    if telegram_text_length(title_plain) > limit:
+    signature_plain = ""
+    signature_html = ""
+    if module == "news":
+        signature_plain = CHANNEL_SIGNATURE
+        signature_html = CHANNEL_SIGNATURE_HTML
+
+    # Budget: title + body + separators + signature.
+    fixed_units = telegram_text_length(title_plain)
+    if signature_plain:
+        fixed_units += 2 + telegram_text_length(signature_plain)
+
+    if fixed_units > limit:
         return None
 
-    fixed_length = telegram_text_length(title_plain)
+    body_budget = limit - fixed_units
     if body_plain:
-        fixed_length += 2
+        body_budget -= 2  # for the blank line between title and body
+        if body_budget < 0:
+            body_budget = 0
 
-    body_budget = max(0, limit - fixed_length)
     if telegram_text_length(body_plain) > body_budget:
-        # Reserve one UTF-16 unit for the ellipsis and keep only full sentences.
         available = max(0, body_budget - 1)
         prefix = truncate_telegram_text(body_plain, available)
         sentence_ends = [
@@ -144,6 +180,8 @@ def make_photo_caption(title, body, limit=1024):
     caption = f"<b>{escape(title_plain)}</b>"
     if body_plain:
         caption += f"\n\n{escape(body_plain)}"
+    if signature_html:
+        caption += f"\n\n{signature_html}"
     return caption
 
 
@@ -172,7 +210,16 @@ def moderation_label(item):
     return result
 
 
-def review_keyboard(draft_id, has_photo=False, moderation_status="unchecked", module="news"):
+def media_status_label(item):
+    if has_draft_video(item):
+        return "🎬 Видео прикреплено"
+    if has_draft_photo(item):
+        return "📷 Фотография прикреплена"
+    return "📎 Без медиа"
+
+
+def review_keyboard(draft_id, item=None, has_photo=False, has_video=False,
+                    moderation_status="unchecked", module="news"):
     rows = [
         [
             InlineKeyboardButton(text="✏️ Заголовок", callback_data=f"edit:title:{draft_id}"),
@@ -182,13 +229,17 @@ def review_keyboard(draft_id, has_photo=False, moderation_status="unchecked", mo
             InlineKeyboardButton(text="🔗 Источник", callback_data=f"edit:source_url:{draft_id}"),
         ],
     ]
-    if has_photo:
+
+    if has_photo or has_video:
         rows.append([
-            InlineKeyboardButton(text="🔄 Заменить фото", callback_data=f"photo:add:{draft_id}"),
-            InlineKeyboardButton(text="🗑 Удалить фото", callback_data=f"photo:remove:{draft_id}"),
+            InlineKeyboardButton(text="🔄 Заменить медиа", callback_data=f"media:add:{draft_id}"),
+            InlineKeyboardButton(text="🗑 Удалить медиа", callback_data=f"media:remove:{draft_id}"),
         ])
     else:
-        rows.append([InlineKeyboardButton(text="📷 Добавить фото", callback_data=f"photo:add:{draft_id}")])
+        rows.append([
+            InlineKeyboardButton(text="📷 Добавить фото", callback_data=f"media:add:{draft_id}"),
+            InlineKeyboardButton(text="🎬 Добавить видео", callback_data=f"media:add:{draft_id}"),
+        ])
 
     rows.append([InlineKeyboardButton(text="👁 Предпросмотр", callback_data=f"preview:{draft_id}")])
     if module == "news":
@@ -224,27 +275,21 @@ def edit_confirm_keyboard():
     ]])
 
 
-def photo_cancel_keyboard():
+def media_cancel_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(
             text="↩️ Отмена",
-            callback_data="cancel_photo"
+            callback_data="cancel_media"
         )
     ]])
 
 
 def draft_message(item):
-    photo_status = (
-        "📷 Фотография прикреплена"
-        if has_draft_photo(item)
-        else "📷 Без фотографии"
-    )
-
     return (
         f"<b>Черновик #{item['id']} · "
         f"{escape(item['module'])}</b>\n\n"
-        f"{format_news(item['title'], item['body'][:2500])}\n\n"
-        f"{photo_status}\n"
+        f"{format_news(item['title'], item['body'][:2500], item['module'])}\n\n"
+        f"{media_status_label(item)}\n"
         f"<b>Модерация:</b> {moderation_label(item)}\n"
         f"<b>Статус:</b> {ai_status_label(item['ai_status'])}\n"
         f"<b>Категория:</b> {escape(item['category'] or '—')}\n"
@@ -281,6 +326,17 @@ def daily_stats_message(today, yesterday):
     )
 
 
+def draft_keyboard(item):
+    return review_keyboard(
+        item["id"],
+        item=item,
+        has_photo=has_draft_photo(item),
+        has_video=has_draft_video(item),
+        moderation_status=item["moderation_status"],
+        module=item["module"],
+    )
+
+
 async def show_pending(message):
     summary = await asyncio.to_thread(get_queue_summary)
     drafts = await asyncio.to_thread(list_pending, 10)
@@ -297,9 +353,7 @@ async def show_pending(message):
     for item in drafts:
         await message.answer(
             draft_message(item),
-            reply_markup=review_keyboard(
-                item["id"], has_draft_photo(item), item["moderation_status"], item["module"]
-            ),
+            reply_markup=draft_keyboard(item),
             disable_web_page_preview=True,
             parse_mode="HTML",
         )
@@ -340,9 +394,7 @@ async def collect_and_notify(bot):
                 await bot.send_message(
                     chat_id=settings.admin_user_id,
                     text=draft_message(item),
-                    reply_markup=review_keyboard(
-                        item["id"], has_draft_photo(item), item["moderation_status"], item["module"]
-                    ),
+                    reply_markup=draft_keyboard(item),
                     disable_web_page_preview=True,
                     parse_mode="HTML",
                 )
@@ -560,9 +612,12 @@ async def receive_edit(message: Message, state: FSMContext):
     )
     await state.set_state(EditDraft.confirming)
 
+    item = await asyncio.to_thread(get_draft, data["draft_id"])
+    module = item["module"] if item else "news"
+
     await message.answer(
         "<b>Проверь новый вариант:</b>\n\n"
-        f"{format_news(new_title, new_body[:3000])}\n\n"
+        f"{format_news(new_title, new_body[:3000], module)}\n\n"
         f"<b>Источник:</b> {escape(new_source_url or '—')}\n\n"
         "Сохранить изменения?",
         reply_markup=edit_confirm_keyboard(),
@@ -605,9 +660,7 @@ async def save_edit(callback: CallbackQuery, state: FSMContext):
     if item:
         await callback.message.edit_text(
             "<b>Изменённый черновик:</b>\n\n" + draft_message(item),
-            reply_markup=review_keyboard(
-                draft_id, has_draft_photo(item), item["moderation_status"], item["module"]
-            ),
+            reply_markup=draft_keyboard(item),
             disable_web_page_preview=True,
             parse_mode="HTML",
         )
@@ -628,8 +681,8 @@ async def cancel_edit(callback: CallbackQuery, state: FSMContext):
     await callback.answer("Отменено")
 
 
-@dp.callback_query(F.data.startswith("photo:add:"))
-async def begin_photo_upload(callback: CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data.startswith("media:add:"))
+async def begin_media_upload(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
@@ -641,20 +694,20 @@ async def begin_photo_upload(callback: CallbackQuery, state: FSMContext):
         await callback.answer("Черновик уже обработан.", show_alert=True)
         return
 
-    await state.set_state(EditDraft.waiting_photo)
+    await state.set_state(EditDraft.waiting_media)
     await state.update_data(draft_id=draft_id)
 
     await callback.message.answer(
-        f"📷 Отправь фотографию для черновика #{draft_id} "
-        "обычным фото, не как файл.\n\n"
-        "Она будет прикреплена к этому черновику.",
-        reply_markup=photo_cancel_keyboard(),
+        f"📎 Отправь фотографию или видео для черновика #{draft_id}.\n\n"
+        "Фото — обычным фото, видео — обычным видео. "
+        "Фото и видео взаимоисключающие: новое заменит предыдущее.",
+        reply_markup=media_cancel_keyboard(),
     )
     await callback.answer()
 
 
-@dp.message(EditDraft.waiting_photo, F.photo)
-async def receive_photo(message: Message, state: FSMContext):
+@dp.message(EditDraft.waiting_media, F.photo | F.video)
+async def receive_media(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
 
@@ -672,43 +725,47 @@ async def receive_photo(message: Message, state: FSMContext):
         await message.answer("Этот черновик уже обработан.")
         return
 
-    old_photo_path = item["photo_path"]
-    photo_file_id = message.photo[-1].file_id
-    saved = await asyncio.to_thread(set_draft_photo, draft_id, photo_file_id)
-    if saved and old_photo_path:
-        try:
-            Path(old_photo_path).unlink(missing_ok=True)
-        except OSError as error:
-            print(f"Не удалось удалить прежний файл фото {old_photo_path}: {error}")
+    if message.video:
+        file_id = message.video.file_id
+        saved = await asyncio.to_thread(set_draft_video, draft_id, file_id)
+        kind = "видео"
+    elif message.photo:
+        file_id = message.photo[-1].file_id
+        saved = await asyncio.to_thread(set_draft_photo, draft_id, file_id)
+        kind = "фотография"
+    else:
+        await message.answer("Ожидалось фото или видео.")
+        return
+
     await state.clear()
 
     if not saved:
-        await message.answer("Не удалось сохранить фото: черновик уже обработан.")
+        await message.answer("Не удалось сохранить медиа: черновик уже обработан.")
         return
 
     item = await asyncio.to_thread(get_draft, draft_id)
 
     await message.answer(
-        "✅ Фотография прикреплена.\n\n" + draft_message(item),
-        reply_markup=review_keyboard(draft_id, True, item["moderation_status"], item["module"]),
+        f"✅ {kind.capitalize()} прикреплено.\n\n" + draft_message(item),
+        reply_markup=draft_keyboard(item),
         disable_web_page_preview=True,
         parse_mode="HTML",
     )
 
 
-@dp.message(EditDraft.waiting_photo)
-async def photo_expected(message: Message):
+@dp.message(EditDraft.waiting_media)
+async def media_expected(message: Message):
     if not is_admin(message.from_user.id):
         return
 
     await message.answer(
-        "Пожалуйста, отправь именно фотографию через Telegram "
+        "Пожалуйста, отправь именно фотографию или видео через Telegram "
         "или нажми /cancel для отмены."
     )
 
 
-@dp.callback_query(F.data == "cancel_photo")
-async def cancel_photo(callback: CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data == "cancel_media")
+async def cancel_media(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
@@ -722,21 +779,19 @@ async def cancel_photo(callback: CallbackQuery, state: FSMContext):
         item = await asyncio.to_thread(get_draft, draft_id)
         if item and item["status"] == "pending":
             await callback.message.answer(
-                "Добавление фото отменено.",
-                reply_markup=review_keyboard(
-                    draft_id, has_draft_photo(item), item["moderation_status"], item["module"]
-                ),
+                "Добавление медиа отменено.",
+                reply_markup=draft_keyboard(item),
             )
         else:
-            await callback.message.answer("Добавление фото отменено.")
+            await callback.message.answer("Добавление медиа отменено.")
     else:
-        await callback.message.answer("Добавление фото отменено.")
+        await callback.message.answer("Добавление медиа отменено.")
 
     await callback.answer("Отменено")
 
 
-@dp.callback_query(F.data.startswith("photo:remove:"))
-async def remove_photo(callback: CallbackQuery):
+@dp.callback_query(F.data.startswith("media:remove:"))
+async def remove_media(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
@@ -748,35 +803,26 @@ async def remove_photo(callback: CallbackQuery):
         await callback.answer("Черновик уже обработан.", show_alert=True)
         return
 
-    if not has_draft_photo(item):
-        await callback.answer("У черновика нет фотографии.")
+    if not has_draft_media(item):
+        await callback.answer("У черновика нет медиа.")
         return
 
-    old_photo_path = item["photo_path"]
-    removed = await asyncio.to_thread(remove_draft_photo, draft_id)
+    removed = await asyncio.to_thread(remove_draft_media, draft_id)
 
     if not removed:
-        await callback.answer("Не удалось удалить фото.", show_alert=True)
+        await callback.answer("Не удалось удалить медиа.", show_alert=True)
         return
-
-    if old_photo_path:
-        try:
-            Path(old_photo_path).unlink(missing_ok=True)
-        except OSError as error:
-            print(f"Не удалось удалить файл фото {old_photo_path}: {error}")
 
     item = await asyncio.to_thread(get_draft, draft_id)
 
-    await callback.message.edit_reply_markup(
-        reply_markup=review_keyboard(draft_id, False, item["moderation_status"], item["module"])
-    )
+    await callback.message.edit_reply_markup(reply_markup=draft_keyboard(item))
     await callback.message.answer(
-        "🗑 Фотография удалена.\n\n" + draft_message(item),
-        reply_markup=review_keyboard(draft_id, False, item["moderation_status"], item["module"]),
+        "🗑 Медиа удалено.\n\n" + draft_message(item),
+        reply_markup=draft_keyboard(item),
         disable_web_page_preview=True,
         parse_mode="HTML",
     )
-    await callback.answer("Фото удалено")
+    await callback.answer("Медиа удалено")
 
 
 async def _get_photo_bytes(bot, item):
@@ -798,7 +844,11 @@ async def _run_moderation(item, bot):
         if has_draft_photo(item):
             photo_bytes = await _get_photo_bytes(bot, item)
         status, reason = await asyncio.to_thread(
-            moderate_content, item["title"], item["body"], photo_bytes
+            moderate_content,
+            item["title"],
+            item["body"],
+            photo_bytes,
+            has_draft_video(item),
         )
         await asyncio.to_thread(set_moderation_result, item["id"], status, reason)
         return status, reason
@@ -819,14 +869,12 @@ async def moderate_draft_callback(callback: CallbackQuery, bot: Bot):
         await callback.answer("Черновик уже обработан.", show_alert=True)
         return
 
-    await callback.answer("Проверяю текст и фотографию…")
+    await callback.answer("Проверяю текст и медиа…")
     status, reason = await _run_moderation(item, bot)
     item = await asyncio.to_thread(get_draft, draft_id)
     await callback.message.answer(
         "<b>Результат модерации</b>\n\n" + draft_message(item),
-        reply_markup=review_keyboard(
-            draft_id, has_draft_photo(item), item["moderation_status"], item["module"]
-        ),
+        reply_markup=draft_keyboard(item),
         disable_web_page_preview=True,
         parse_mode="HTML",
     )
@@ -850,7 +898,6 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
         await callback.answer("Черновик уже обработан.", show_alert=True)
         return
 
-    # The current moderation workflow is intentionally limited to news drafts.
     moderation_status = item["moderation_status"] or "unchecked"
     if item["module"] != "news":
         moderation_status = "green"
@@ -872,26 +919,62 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
         await callback.answer("Не задан ID канала в .env", show_alert=True)
         return
 
-    post_text = format_news(item["title"], item["body"])
-    if not has_draft_photo(item) and len(post_text) > 4096:
-        await callback.answer("Текст длиннее лимита Telegram (4096 символов). Сократи его перед публикацией.", show_alert=True)
-        return
-
     try:
-        if has_draft_photo(item):
-            caption = make_photo_caption(item["title"], item["body"])
+        if has_draft_media(item):
+            caption = make_media_caption(item["title"], item["body"], item["module"])
             if caption is None:
-                await callback.answer("Не удалось уместить заголовок и целое предложение в лимит подписи Telegram. Сократи текст.", show_alert=True)
+                await callback.answer(
+                    "Не удалось уместить заголовок, целое предложение и подпись канала "
+                    "в лимит подписи Telegram (1024 символа). Сократи текст.",
+                    show_alert=True,
+                )
                 return
-            await bot.send_photo(chat_id=target, photo=draft_photo_input(item), caption=caption, parse_mode="HTML")
+            media, kind = draft_media_input(item)
+            try:
+                if kind == "photo":
+                    await bot.send_photo(
+                        chat_id=target, photo=media,
+                        caption=caption, parse_mode="HTML",
+                    )
+                else:
+                    await bot.send_video(
+                        chat_id=target, video=media,
+                        caption=caption, parse_mode="HTML",
+                        supports_streaming=True,
+                    )
+            except Exception as media_error:
+                # Fallback: publish as text if media upload fails.
+                print(f"Не удалось отправить медиа ({kind}): {media_error}. Публикую текстом.")
+                post_text = format_news(item["title"], item["body"], item["module"])
+                if len(post_text) > 4096:
+                    await callback.answer(
+                        "Медиа не удалось отправить, а текст длиннее 4096 символов. Сократи текст.",
+                        show_alert=True,
+                    )
+                    return
+                await bot.send_message(
+                    chat_id=target, text=post_text,
+                    disable_web_page_preview=True, parse_mode="HTML",
+                )
         else:
+            post_text = format_news(item["title"], item["body"], item["module"])
+            if len(post_text) > 4096:
+                await callback.answer("Текст длиннее лимита Telegram (4096 символов). Сократи его перед публикацией.", show_alert=True)
+                return
             await bot.send_message(
                 chat_id=target,
                 text=post_text,
                 disable_web_page_preview=True,
                 parse_mode="HTML",
             )
-        await asyncio.to_thread(set_status, draft_id, "published")
+
+        published = await asyncio.to_thread(set_status, draft_id, "published")
+        if not published:
+            await callback.answer(
+                "Черновик уже был обработан другим действием. Публикация не выполнена.",
+                show_alert=True,
+            )
+            return
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.answer("Опубликовано")
     except Exception as error:
@@ -920,24 +1003,30 @@ async def preview_draft(callback: CallbackQuery, bot: Bot):
         await callback.answer("Черновик уже обработан.", show_alert=True)
         return
 
-    post_text = format_news(item["title"], item["body"])
-
     try:
-        if has_draft_photo(item):
-            caption = make_photo_caption(item["title"], item["body"])
+        if has_draft_media(item):
+            caption = make_media_caption(item["title"], item["body"], item["module"])
             if caption is None:
                 await callback.answer(
-                    "Не удалось уместить заголовок и целое предложение в лимит подписи Telegram (1024 символа). Сократи заголовок или текст.",
+                    "Не удалось уместить заголовок, целое предложение и подпись канала "
+                    "в лимит подписи Telegram (1024 символа). Сократи заголовок или текст.",
                     show_alert=True,
                 )
                 return
-            await bot.send_photo(
-                chat_id=callback.from_user.id,
-                photo=draft_photo_input(item),
-                caption=caption,
-                parse_mode="HTML",
-            )
+            media, kind = draft_media_input(item)
+            if kind == "photo":
+                await bot.send_photo(
+                    chat_id=callback.from_user.id, photo=media,
+                    caption=caption, parse_mode="HTML",
+                )
+            else:
+                await bot.send_video(
+                    chat_id=callback.from_user.id, video=media,
+                    caption=caption, parse_mode="HTML",
+                    supports_streaming=True,
+                )
         else:
+            post_text = format_news(item["title"], item["body"], item["module"])
             await bot.send_message(
                 chat_id=callback.from_user.id,
                 text=post_text,
@@ -975,7 +1064,10 @@ async def reject(callback: CallbackQuery):
         await callback.answer("Черновик уже обработан.")
         return
 
-    await asyncio.to_thread(set_status, draft_id, "rejected")
+    rejected = await asyncio.to_thread(set_status, draft_id, "rejected")
+    if not rejected:
+        await callback.answer("Черновик уже был обработан другим действием.")
+        return
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Отклонено")
 
