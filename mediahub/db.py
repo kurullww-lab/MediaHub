@@ -29,6 +29,8 @@ def init_db():
             ai_status TEXT NOT NULL DEFAULT 'unknown',
             photo_file_id TEXT,
             photo_path TEXT,
+            video_file_id TEXT,
+            video_path TEXT,
             moderation_status TEXT NOT NULL DEFAULT 'unchecked',
             moderation_reason TEXT,
             moderation_checked_at TEXT,
@@ -43,6 +45,8 @@ def init_db():
             "ai_status": "TEXT NOT NULL DEFAULT 'unknown'",
             "photo_file_id": "TEXT",
             "photo_path": "TEXT",
+            "video_file_id": "TEXT",
+            "video_path": "TEXT",
             "moderation_status": "TEXT NOT NULL DEFAULT 'unchecked'",
             "moderation_reason": "TEXT",
             "moderation_checked_at": "TEXT",
@@ -84,13 +88,14 @@ def add_draft(
     ai_status="unknown",
     content_fingerprint=None,
     photo_path=None,
+    video_path=None,
 ):
     with connect() as conn:
         cur = conn.execute(
             """INSERT INTO drafts
             (module, title, body, source_url, category, ai_status,
-             content_fingerprint, photo_path)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+             content_fingerprint, photo_path, video_path)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 module,
                 title,
@@ -100,6 +105,7 @@ def add_draft(
                 ai_status,
                 content_fingerprint,
                 photo_path,
+                video_path,
             ),
         )
         return cur.lastrowid
@@ -116,7 +122,6 @@ def list_pending(limit=10):
 
 
 def get_queue_summary():
-    """Returns summary counts for the news queue and published items."""
     with connect() as conn:
         row = conn.execute("""
             SELECT
@@ -142,7 +147,6 @@ def get_queue_summary():
 
 
 def get_daily_stats(days_back=0):
-    """Returns counts for drafts created, published, and rejected on a given day offset."""
     offset_days = max(0, int(days_back))
     modifier = f"-{offset_days} days"
     with connect() as conn:
@@ -249,36 +253,119 @@ def update_draft_fields(draft_id, title, body, source_url=""):
 
 
 def update_draft(draft_id, title, body):
-    """Updates text and invalidates the previous moderation result."""
     item = get_draft(draft_id)
     current_source = item["source_url"] if item else ""
     return update_draft_fields(draft_id, title, body, current_source)
 
 
+def _invalidate_moderation(conn, draft_id):
+    conn.execute(
+        """UPDATE drafts
+        SET moderation_status='unchecked', moderation_reason=NULL,
+            moderation_checked_at=NULL
+        WHERE id=? AND status='pending'""",
+        (draft_id,),
+    )
+
+
 def set_draft_photo(draft_id, photo_file_id):
-    """Saves a Bot API photo and invalidates the previous moderation result."""
+    """Saves a Bot API photo. Photo and video are mutually exclusive: video is cleared."""
+    item = get_draft(draft_id)
+    if not item or item["status"] != "pending":
+        return False
+    old_video_path = item["video_path"]
+
     with connect() as conn:
         cur = conn.execute(
             """UPDATE drafts
-            SET photo_file_id=?, photo_path=NULL, moderation_status='unchecked',
-                moderation_reason=NULL, moderation_checked_at=NULL
+            SET photo_file_id=?, photo_path=NULL,
+                video_file_id=NULL, video_path=NULL,
+                moderation_status='unchecked', moderation_reason=NULL,
+                moderation_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (photo_file_id, draft_id),
         )
-        return cur.rowcount > 0
+        changed = cur.rowcount > 0
+
+    if changed and old_video_path:
+        Path(old_video_path).unlink(missing_ok=True)
+    return changed
 
 
 def remove_draft_photo(draft_id):
-    """Removes either a Bot API photo or a locally stored source photo."""
     with connect() as conn:
         cur = conn.execute(
             """UPDATE drafts
-            SET photo_file_id=NULL, photo_path=NULL, moderation_status='unchecked',
-                moderation_reason=NULL, moderation_checked_at=NULL
+            SET photo_file_id=NULL, photo_path=NULL,
+                moderation_status='unchecked', moderation_reason=NULL,
+                moderation_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (draft_id,),
         )
         return cur.rowcount > 0
+
+
+def set_draft_video(draft_id, video_file_id):
+    """Saves a Bot API video. Photo and video are mutually exclusive: photo is cleared."""
+    item = get_draft(draft_id)
+    if not item or item["status"] != "pending":
+        return False
+    old_photo_path = item["photo_path"]
+
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET video_file_id=?, video_path=NULL,
+                photo_file_id=NULL, photo_path=NULL,
+                moderation_status='unchecked', moderation_reason=NULL,
+                moderation_checked_at=NULL
+            WHERE id=? AND status='pending'""",
+            (video_file_id, draft_id),
+        )
+        changed = cur.rowcount > 0
+
+    if changed and old_photo_path:
+        Path(old_photo_path).unlink(missing_ok=True)
+    return changed
+
+
+def remove_draft_video(draft_id):
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET video_file_id=NULL, video_path=NULL,
+                moderation_status='unchecked', moderation_reason=NULL,
+                moderation_checked_at=NULL
+            WHERE id=? AND status='pending'""",
+            (draft_id,),
+        )
+        return cur.rowcount > 0
+
+
+def remove_draft_media(draft_id):
+    item = get_draft(draft_id)
+    if not item or item["status"] != "pending":
+        return False
+    photo_path = item["photo_path"]
+    video_path = item["video_path"]
+
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET photo_file_id=NULL, photo_path=NULL,
+                video_file_id=NULL, video_path=NULL,
+                moderation_status='unchecked', moderation_reason=NULL,
+                moderation_checked_at=NULL
+            WHERE id=? AND status='pending'""",
+            (draft_id,),
+        )
+        changed = cur.rowcount > 0
+
+    if changed:
+        for path in (photo_path, video_path):
+            if path:
+                Path(path).unlink(missing_ok=True)
+    return changed
 
 
 def set_moderation_result(draft_id, status, reason):
@@ -294,19 +381,21 @@ def set_moderation_result(draft_id, status, reason):
 
 
 def set_status(draft_id, status):
+    """Atomically transitions a pending draft. Prevents double publish/reject."""
     with connect() as conn:
         if status == "published":
-            conn.execute(
+            cur = conn.execute(
                 """UPDATE drafts
                 SET status=?, published_at=CURRENT_TIMESTAMP
-                WHERE id=?""",
+                WHERE id=? AND status='pending'""",
                 (status, draft_id),
             )
         else:
-            conn.execute(
-                "UPDATE drafts SET status=? WHERE id=?",
+            cur = conn.execute(
+                "UPDATE drafts SET status=? WHERE id=? AND status='pending'",
                 (status, draft_id),
             )
+        return cur.rowcount > 0
 
 
 def url_seen(url):
