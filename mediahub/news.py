@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import feedparser
+import requests
 
 from .ai_editor import rewrite_news
 from .config import settings
@@ -95,6 +96,20 @@ def build_fingerprint(title, body=""):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
+def _fetch_feed(url):
+    try:
+        response = requests.get(
+            url,
+            timeout=20,
+            headers={"User-Agent": "MediaHub/1.0 (+RSS reader)"},
+        )
+        response.raise_for_status()
+        return feedparser.parse(response.content)
+    except Exception as error:
+        print(f"Ошибка загрузки RSS {url}: {type(error).__name__}: {error}")
+        return None
+
+
 def collect_news():
     sources_file = Path(settings.rss_sources_path)
     if not sources_file.exists():
@@ -107,10 +122,8 @@ def collect_news():
         if not source.get("enabled", True):
             continue
 
-        try:
-            feed = feedparser.parse(source["url"])
-        except Exception as error:
-            print(f"Ошибка загрузки RSS {source.get('url')}: {error}")
+        feed = _fetch_feed(source["url"])
+        if not feed:
             continue
 
         for entry in feed.entries[:20]:
