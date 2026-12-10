@@ -27,6 +27,7 @@ from .db import (
     latest_draft_id,
     list_drafts_after,
     list_pending,
+    list_recent_processed,   # <-- новое
     remove_draft_media,
     set_draft_photo,
     set_draft_video,
@@ -34,6 +35,7 @@ from .db import (
     set_status,
     update_draft_fields,
 )
+
 from .moderation import moderate_content
 from .news import collect_news
 from .sports import create_demo_sports_draft
@@ -46,13 +48,8 @@ COLLECT_INTERVAL = 180
 MAX_NOTIFICATIONS_PER_RUN = 25
 collect_lock = asyncio.Lock()
 
-CHANNEL_SIGNATURE_SEPARATOR = "_" * 30
-CHANNEL_SIGNATURE_CONTACTS = "⚡️ Будь в курсе событий!\n👉 https://t.me/srocno_newz"
-CHANNEL_SIGNATURE = (
-    f"{CHANNEL_SIGNATURE_SEPARATOR}\n{CHANNEL_SIGNATURE_CONTACTS}"
-)
+CHANNEL_SIGNATURE = "⚡️ Будь в курсе событий!\n👉 https://t.me/srocno_newz"
 CHANNEL_SIGNATURE_HTML = (
-    f"{CHANNEL_SIGNATURE_SEPARATOR}\n"
     '⚡️ Будь в курсе событий!\n'
     '👉 <a href="https://t.me/srocno_newz">https://t.me/srocno_newz</a>'
 )
@@ -157,6 +154,7 @@ def make_media_caption(title, body, module="news", limit=1024):
         signature_plain = CHANNEL_SIGNATURE
         signature_html = CHANNEL_SIGNATURE_HTML
 
+    # Budget: title + body + separators + signature.
     fixed_units = telegram_text_length(title_plain)
     if signature_plain:
         fixed_units += 2 + telegram_text_length(signature_plain)
@@ -166,7 +164,7 @@ def make_media_caption(title, body, module="news", limit=1024):
 
     body_budget = limit - fixed_units
     if body_plain:
-        body_budget -= 2
+        body_budget -= 2  # for the blank line between title and body
         if body_budget < 0:
             body_budget = 0
 
@@ -187,47 +185,6 @@ def make_media_caption(title, body, module="news", limit=1024):
     if signature_html:
         caption += f"\n\n{signature_html}"
     return caption
-
-
-def _format_draft_for_edit(title, body):
-    return (
-        "ЗАГОЛОВОК:\n"
-        f"{title}\n\n"
-        "ТЕКСТ:\n"
-        f"{body}"
-    )
-
-
-def _parse_edited_draft(text):
-    """Parse 'ЗАГОЛОВОК:\\n...\\n\\nТЕКСТ:\\n...' back into (title, body)."""
-    raw = (text or "").strip()
-    if not raw:
-        raise ValueError("Пустой текст. Пришли заголовок и текст в формате из подсказки.")
-
-    match = re.search(
-        r"ЗАГОЛОВОК\s*:\s*(.*?)\s*ТЕКСТ\s*:\s*(.*)",
-        raw,
-        re.DOTALL | re.IGNORECASE,
-    )
-    if not match:
-        raise ValueError(
-            "Не нашёл блоки «ЗАГОЛОВОК:» и «ТЕКСТ:». "
-            "Пришли ответ в формате из подсказки."
-        )
-
-    title = match.group(1).strip()
-    body = match.group(2).strip()
-
-    if not title:
-        raise ValueError("Заголовок пустой.")
-    if not body:
-        raise ValueError("Текст пустой.")
-    if len(title) > 250:
-        raise ValueError(f"Заголовок длиннее 250 символов ({len(title)}).")
-    if len(body) > 3500:
-        raise ValueError(f"Текст длиннее 3500 символов ({len(body)}).")
-
-    return title, body
 
 
 def ai_status_label(status):
@@ -266,8 +223,13 @@ def media_status_label(item):
 def review_keyboard(draft_id, item=None, has_photo=False, has_video=False,
                     moderation_status="unchecked", module="news"):
     rows = [
-        [InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit:{draft_id}")],
-        [InlineKeyboardButton(text="🔗 Источник", callback_data=f"edit_source:{draft_id}")],
+        [
+            InlineKeyboardButton(text="✏️ Заголовок", callback_data=f"edit:title:{draft_id}"),
+            InlineKeyboardButton(text="📝 Текст", callback_data=f"edit:body:{draft_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="🔗 Источник", callback_data=f"edit:source_url:{draft_id}"),
+        ],
     ]
 
     if has_photo or has_video:
@@ -324,14 +286,26 @@ def media_cancel_keyboard():
     ]])
 
 
+ddef status_banner(item):
+    status = item["status"]
+    if status == "pending":
+        return "🕓 <b>ЧЕРНОВИК · ОЖИДАЕТ РЕШЕНИЯ</b>"
+    if status == "published":
+        published_at = item["published_at"] or item["created_at"]
+        return f"✅ <b>ОПУБЛИКОВАНО</b> · {escape(published_at)}"
+    if status == "rejected":
+        return "🗑 <b>ОТКЛОНЕНО</b>"
+    return f"❔ <b>СТАТУС: {escape(status)}</b>"
+
+
 def draft_message(item):
     return (
-        f"<b>Черновик #{item['id']} · "
-        f"{escape(item['module'])}</b>\n\n"
+        f"{status_banner(item)}\n"
+        f"<b>Черновик #{item['id']} · {escape(item['module'])}</b>\n\n"
         f"{format_news(item['title'], item['body'][:2500], item['module'])}\n\n"
         f"{media_status_label(item)}\n"
         f"<b>Модерация:</b> {moderation_label(item)}\n"
-        f"<b>Статус:</b> {ai_status_label(item['ai_status'])}\n"
+        f"<b>Статус ИИ:</b> {ai_status_label(item['ai_status'])}\n"
         f"<b>Категория:</b> {escape(item['category'] or '—')}\n"
         f"<b>Источник:</b> {escape(item['source_url'] or '—')}"
     )
@@ -535,6 +509,7 @@ async def help_command(message: Message):
         "/help — список команд\n"
         "/queue — очередь черновиков и сводка статусов\n"
         "/stats — статистика за день\n"
+        "/published — последние опубликованные и отклонённые\n"
         "/collect — собрать новости сейчас\n"
         "/cancel — отменить текущее действие\n\n"
         "Публикация выполняется только вручную после проверки.",
@@ -562,14 +537,60 @@ async def stats_command(message: Message):
         parse_mode="HTML",
     )
 
+@dp.message(Command("published"))
+async def published_command(message: Message):
+    if not is_admin(message.from_user.id):
+        return
 
-@dp.callback_query(F.data.startswith("edit_source:"))
-async def begin_edit_source(callback: CallbackQuery, state: FSMContext):
+    items = await asyncio.to_thread(list_recent_processed, 20)
+
+    if not items:
+        await message.answer("Пока нет опубликованных или отклонённых новостей.")
+        return
+
+    lines = ["<b>Последние 20 обработанных</b>\n"]
+    for item in items:
+        if item["status"] == "published":
+            mark = "✅"
+            when = item["published_at"] or item["created_at"]
+        else:
+            mark = "🗑"
+            when = item["created_at"]
+
+        title = item["title"]
+        if len(title) > 90:
+            title = title[:90].rstrip() + "…"
+
+        lines.append(
+            f"{mark} <b>#{item['id']}</b> · {escape(item['module'])}\n"
+            f"   {escape(title)}\n"
+            f"   <i>{escape(when)}</i>"
+        )
+
+    # Telegram: одно сообщение ≤ 4096 символов; бьём на части по ~3500.
+    chunk = ""
+    for block in lines:
+        if len(chunk) + len(block) + 2 > 3500:
+            await message.answer(chunk, parse_mode="HTML", disable_web_page_preview=True)
+            chunk = ""
+        chunk += block + "\n\n"
+
+    if chunk.strip():
+        await message.answer(chunk, parse_mode="HTML", disable_web_page_preview=True)    
+
+
+@dp.callback_query(F.data.startswith("edit:"))
+async def begin_edit(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
 
-    draft_id = int(callback.data.split(":")[1])
+    _, field, draft_id_text = callback.data.split(":", 2)
+    if field not in {"title", "body", "source_url"}:
+        await callback.answer("Неизвестное поле.", show_alert=True)
+        return
+
+    draft_id = int(draft_id_text)
     item = await asyncio.to_thread(get_draft, draft_id)
 
     if not item or item["status"] != "pending":
@@ -580,67 +601,30 @@ async def begin_edit_source(callback: CallbackQuery, state: FSMContext):
     await state.set_state(EditDraft.waiting_value)
     await state.update_data(
         draft_id=draft_id,
-        edit_mode="source",
+        field=field,
         old_title=item["title"],
         old_body=item["body"],
         old_source_url=current_source,
     )
 
-    await callback.message.answer(
-        f"🔗 <b>Новый источник для черновика #{draft_id}</b> (до 500 символов).\n"
-        "Отправь ссылку или <code>-</code>, чтобы очистить источник.\n\n"
-        f"<b>Сейчас:</b>\n<code>{escape(current_source or '—')}</code>",
-        reply_markup=edit_input_keyboard(),
-        parse_mode="HTML",
-    )
-    await callback.answer()
+    if field == "title":
+        prompt = (
+            f"✏️ <b>Новый заголовок для черновика #{draft_id}</b> (до 250 символов).\n\n"
+            f"<b>Сейчас:</b>\n<code>{escape(item['title'])}</code>"
+        )
+    elif field == "body":
+        prompt = (
+            f"📝 <b>Новый текст для черновика #{draft_id}</b> (до 3500 символов).\n\n"
+            f"<b>Сейчас:</b>\n<code>{escape(item['body'][:1200])}</code>"
+        )
+    else:
+        prompt = (
+            f"🔗 <b>Новый источник для черновика #{draft_id}</b> (до 500 символов).\n"
+            "Отправь ссылку или <code>-</code>, чтобы очистить источник.\n\n"
+            f"<b>Сейчас:</b>\n<code>{escape(current_source or '—')}</code>"
+        )
 
-
-@dp.callback_query(F.data.startswith("edit:"))
-async def begin_edit(callback: CallbackQuery, state: FSMContext):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-
-    parts = callback.data.split(":", 1)
-    if len(parts) != 2 or not parts[1].isdigit():
-        await callback.answer("Устаревшая кнопка. Открой /queue.", show_alert=True)
-        return
-
-    draft_id = int(parts[1])
-    item = await asyncio.to_thread(get_draft, draft_id)
-
-    if not item or item["status"] != "pending":
-        await callback.answer("Черновик уже обработан.", show_alert=True)
-        return
-
-    await state.set_state(EditDraft.waiting_value)
-    await state.update_data(
-        draft_id=draft_id,
-        edit_mode="content",
-        old_title=item["title"],
-        old_body=item["body"],
-        old_source_url=item["source_url"] or "",
-    )
-
-    current_block = _format_draft_for_edit(item["title"], item["body"])
-    prompt_text = (
-        f"✏️ <b>Редактирование черновика #{draft_id}</b>\n\n"
-        "Пришли заголовок и текст в формате:\n\n"
-        "<code>ЗАГОЛОВОК:\n"
-        "Короткий заголовок\n\n"
-        "ТЕКСТ:\n"
-        "Первый абзац.\n\n"
-        "Второй абзац.</code>\n\n"
-        "Заголовок — до 250 символов, текст — до 3500.\n"
-        "Регистр «ЗАГОЛОВОК»/«ТЕКСТ» не важен.\n\n"
-        f"<b>Сейчас:</b>\n<code>{escape(current_block[:3500])}</code>"
-    )
-    await callback.message.answer(
-        prompt_text,
-        reply_markup=edit_input_keyboard(),
-        parse_mode="HTML",
-    )
+    await callback.message.answer(prompt, reply_markup=edit_input_keyboard(), parse_mode="HTML")
     await callback.answer()
 
 
@@ -650,59 +634,37 @@ async def receive_edit(message: Message, state: FSMContext):
         return
 
     if not message.text or not message.text.strip():
-        await message.answer(
-            "Нужен текст. Пришли ответ в формате из подсказки.",
-            reply_markup=edit_input_keyboard(),
-        )
+        await message.answer("Нужен текст. Отправь текстовое сообщение.", reply_markup=edit_input_keyboard())
         return
 
     data = await state.get_data()
-    edit_mode = data.get("edit_mode", "content")
+    field = data["field"]
+    value = message.text.strip()
 
-    if edit_mode == "source":
-        value = message.text.strip()
+    new_title = data["old_title"]
+    new_body = data["old_body"]
+    new_source_url = data.get("old_source_url", "")
+
+    if field == "title":
+        if len(value) > 250:
+            await message.answer("Максимум 250 символов. Отправь заголовок ещё раз.", reply_markup=edit_input_keyboard())
+            return
+        new_title = value
+    elif field == "body":
+        if len(value) > 3500:
+            await message.answer("Максимум 3500 символов. Отправь текст ещё раз.", reply_markup=edit_input_keyboard())
+            return
+        new_body = value
+    else:
         if len(value) > 500:
-            await message.answer(
-                "Максимум 500 символов. Отправь ссылку ещё раз.",
-                reply_markup=edit_input_keyboard(),
-            )
+            await message.answer("Максимум 500 символов. Отправь ссылку ещё раз.", reply_markup=edit_input_keyboard())
             return
         new_source_url = "" if value in {"-", "очистить", "удалить"} else value
-
-        saved = await asyncio.to_thread(
-            update_draft_fields,
-            data["draft_id"],
-            data["old_title"],
-            data["old_body"],
-            new_source_url,
-        )
-        await state.clear()
-
-        if not saved:
-            await message.answer("Черновик уже обработан. Изменения не сохранены.")
-            return
-
-        item = await asyncio.to_thread(get_draft, data["draft_id"])
-        await message.answer(
-            "<b>Источник обновлён.</b>\n\n" + draft_message(item),
-            reply_markup=draft_keyboard(item),
-            disable_web_page_preview=True,
-            parse_mode="HTML",
-        )
-        return
-
-    try:
-        new_title, new_body = _parse_edited_draft(message.text)
-    except ValueError as error:
-        await message.answer(
-            f"⚠️ {error}\n\nПопробуй ещё раз.",
-            reply_markup=edit_input_keyboard(),
-        )
-        return
 
     await state.update_data(
         new_title=new_title,
         new_body=new_body,
+        new_source_url=new_source_url,
     )
     await state.set_state(EditDraft.confirming)
 
@@ -712,7 +674,7 @@ async def receive_edit(message: Message, state: FSMContext):
     await message.answer(
         "<b>Проверь новый вариант:</b>\n\n"
         f"{format_news(new_title, new_body[:3000], module)}\n\n"
-        f"<b>Источник:</b> {escape(data.get('old_source_url') or '—')}\n\n"
+        f"<b>Источник:</b> {escape(new_source_url or '—')}\n\n"
         "Сохранить изменения?",
         reply_markup=edit_confirm_keyboard(),
         disable_web_page_preview=True,
@@ -738,7 +700,7 @@ async def save_edit(callback: CallbackQuery, state: FSMContext):
         draft_id,
         data["new_title"],
         data["new_body"],
-        data.get("old_source_url", ""),
+        data.get("new_source_url", ""),
     )
 
     await state.clear()
@@ -1037,6 +999,7 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
                         supports_streaming=True,
                     )
             except Exception as media_error:
+                # Fallback: publish as text if media upload fails.
                 print(f"Не удалось отправить медиа ({kind}): {media_error}. Публикую текстом.")
                 post_text = format_news(item["title"], item["body"], item["module"])
                 if len(post_text) > 4096:
@@ -1061,18 +1024,31 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
                 parse_mode="HTML",
             )
 
-        published = await asyncio.to_thread(set_status, draft_id, "published")
+               published = await asyncio.to_thread(set_status, draft_id, "published")
         if not published:
             await callback.answer(
                 "Черновик уже был обработан другим действием. Публикация не выполнена.",
                 show_alert=True,
             )
             return
-        await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.answer("Опубликовано")
-    except Exception as error:
-        await callback.answer(f"Ошибка публикации: {str(error)[:150]}", show_alert=True)
 
+        fresh = await asyncio.to_thread(get_draft, draft_id)
+        try:
+            await callback.message.edit_text(
+                draft_message(fresh),
+                reply_markup=None,
+                disable_web_page_preview=True,
+                parse_mode="HTML",
+            )
+        except Exception as edit_error:
+            # Fallback: at least remove buttons so the card isn't actionable.
+            print(f"Не удалось обновить карточку после публикации: {edit_error}")
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+
+            await callback.answer("Опубликовано")
 
 @dp.callback_query(F.data.startswith("approve_yellow:"))
 async def approve_yellow(callback: CallbackQuery, bot: Bot):
@@ -1161,7 +1137,22 @@ async def reject(callback: CallbackQuery):
     if not rejected:
         await callback.answer("Черновик уже был обработан другим действием.")
         return
-    await callback.message.edit_reply_markup(reply_markup=None)
+
+    fresh = await asyncio.to_thread(get_draft, draft_id)
+    try:
+        await callback.message.edit_text(
+            draft_message(fresh),
+            reply_markup=None,
+            disable_web_page_preview=True,
+            parse_mode="HTML",
+        )
+    except Exception as edit_error:
+        print(f"Не удалось обновить карточку после отклонения: {edit_error}")
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
     await callback.answer("Отклонено")
 
 
@@ -1185,6 +1176,7 @@ async def run_bot():
                     BotCommand(command="stats", description="Статистика за день"),
                     BotCommand(command="collect", description="Собрать новости сейчас"),
                     BotCommand(command="cancel", description="Отменить текущее действие"),
+                    BotCommand(command="published", description="Последние опубликованные/отклонённые"),
                 ])
                 break
             except TelegramNetworkError as error:
