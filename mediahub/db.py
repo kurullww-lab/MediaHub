@@ -449,3 +449,14 @@ def mark_fingerprint_seen(fingerprint, sample_title=""):
                 sample_title=COALESCE(NULLIF(excluded.sample_title, ''), seen_fingerprints.sample_title)""",
             (fingerprint, sample_title[:250]),
         )
+
+def list_recent_processed(limit=20):
+    """Returns the most recently published/rejected drafts (newest first)."""
+    with connect() as conn:
+        return conn.execute(
+            """SELECT * FROM drafts
+            WHERE status IN ('published', 'rejected')
+            ORDER BY COALESCE(published_at, created_at) DESC, id DESC
+            LIMIT ?""",
+            (limit,),
+        ).fetchall()        
