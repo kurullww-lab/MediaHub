@@ -41,7 +41,7 @@ from .telegram_news import collect_telegram_news
 
 dp = Dispatcher(storage=MemoryStorage())
 
-COLLECT_INTERVAL = 600
+COLLECT_INTERVAL = 180
 MAX_NOTIFICATIONS_PER_RUN = 25
 collect_lock = asyncio.Lock()
 
