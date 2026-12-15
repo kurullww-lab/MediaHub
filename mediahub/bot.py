@@ -29,6 +29,7 @@ from .db import (
     list_pending,
     list_recent_processed,
     remove_draft_media,
+    set_ai_status,
     set_draft_photo,
     set_draft_video,
     set_moderation_result,
@@ -57,6 +58,8 @@ CHANNEL_SIGNATURE_HTML = (
     '⚡️ Будь в курсе событий!\n'
     '👉 <a href="https://t.me/srocno_newz">https://t.me/srocno_newz</a>'
 )
+
+MANUAL_TITLE_PREFIX = "⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА:"
 
 
 class EditDraft(StatesGroup):
@@ -148,7 +151,6 @@ def truncate_telegram_text(value, max_units):
 
 
 def make_media_caption(title, body, module="news", limit=1024):
-    """Build one compact media caption with the channel signature; shorten at sentence ends."""
     title_plain = (title or "").strip()
     body_plain = re.sub(r"\*\*(.*?)\*\*", r"\1", body or "", flags=re.DOTALL).strip()
 
@@ -200,7 +202,6 @@ def _format_draft_for_edit(title, body):
 
 
 def _parse_edited_draft(text):
-    """Parse 'ЗАГОЛОВОК:\\n...\\n\\nТЕКСТ:\\n...' back into (title, body)."""
     raw = (text or "").strip()
     if not raw:
         raise ValueError("Пустой текст. Пришли заголовок и текст в формате из подсказки.")
@@ -277,11 +278,20 @@ def status_banner(item):
 
 
 def review_keyboard(draft_id, item=None, has_photo=False, has_video=False,
-                    moderation_status="unchecked", module="news"):
+                    moderation_status="unchecked", module="news",
+                    ai_status="unknown"):
     rows = [
         [InlineKeyboardButton(text="✏️ Редактировать", callback_data=f"edit:{draft_id}")],
         [InlineKeyboardButton(text="🔗 Источник", callback_data=f"edit_source:{draft_id}")],
     ]
+
+    if ai_status == "manual" and module == "news":
+        rows.append([
+            InlineKeyboardButton(
+                text="🔄 Перегенерировать через Gemini",
+                callback_data=f"regenerate:{draft_id}",
+            )
+        ])
 
     if has_photo or has_video:
         rows.append([
@@ -317,23 +327,14 @@ def edit_input_keyboard():
 
 def edit_confirm_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="💾 Сохранить",
-            callback_data="save_edit"
-        ),
-        InlineKeyboardButton(
-            text="↩️ Отмена",
-            callback_data="cancel_edit"
-        ),
+        InlineKeyboardButton(text="💾 Сохранить", callback_data="save_edit"),
+        InlineKeyboardButton(text="↩️ Отмена", callback_data="cancel_edit"),
     ]])
 
 
 def media_cancel_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text="↩️ Отмена",
-            callback_data="cancel_media"
-        )
+        InlineKeyboardButton(text="↩️ Отмена", callback_data="cancel_media")
     ]])
 
 
@@ -387,6 +388,7 @@ def draft_keyboard(item):
         has_video=has_draft_video(item),
         moderation_status=item["moderation_status"],
         module=item["module"],
+        ai_status=item["ai_status"],
     )
 
 
@@ -394,10 +396,7 @@ async def show_pending(message):
     summary = await asyncio.to_thread(get_queue_summary)
     drafts = await asyncio.to_thread(list_pending, 10)
 
-    await message.answer(
-        queue_summary_message(summary),
-        parse_mode="HTML",
-    )
+    await message.answer(queue_summary_message(summary), parse_mode="HTML")
 
     if not drafts:
         await message.answer("Очередь пуста.")
@@ -469,11 +468,7 @@ async def automatic_monitor(bot):
     while True:
         try:
             count = await collect_and_notify(bot)
-            print(
-                f"Автоматическая проверка завершена. "
-                f"Новых черновиков: {count}"
-            )
-
+            print(f"Автоматическая проверка завершена. Новых черновиков: {count}")
         except Exception as error:
             print(f"Ошибка автоматического мониторинга: {error}")
 
@@ -502,7 +497,6 @@ async def start(message: Message):
 async def cancel_command(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
-
     await state.clear()
     await message.answer("Текущее действие отменено.")
 
@@ -513,7 +507,6 @@ async def collect(message: Message, bot: Bot):
         return
 
     await message.answer("Начинаю сбор новостей...")
-
     try:
         count = await collect_and_notify(bot)
         await message.answer(
@@ -528,7 +521,6 @@ async def collect(message: Message, bot: Bot):
 async def sports(message: Message):
     if not is_admin(message.from_user.id):
         return
-
     try:
         draft_id = await asyncio.to_thread(create_demo_sports_draft)
         await message.answer(
@@ -561,7 +553,6 @@ async def help_command(message: Message):
 async def queue(message: Message):
     if not is_admin(message.from_user.id):
         return
-
     await show_pending(message)
 
 
@@ -610,7 +601,6 @@ async def published_command(message: Message):
 async def stats_command(message: Message):
     if not is_admin(message.from_user.id):
         return
-
     today_stats = await asyncio.to_thread(get_daily_stats, 0)
     yesterday_stats = await asyncio.to_thread(get_daily_stats, 1)
     await message.answer(
@@ -756,10 +746,7 @@ async def receive_edit(message: Message, state: FSMContext):
         )
         return
 
-    await state.update_data(
-        new_title=new_title,
-        new_body=new_body,
-    )
+    await state.update_data(new_title=new_title, new_body=new_body)
     await state.set_state(EditDraft.confirming)
 
     item = await asyncio.to_thread(get_draft, data["draft_id"])
@@ -825,7 +812,6 @@ async def cancel_edit(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
-
     await state.clear()
     await callback.message.edit_text("Редактирование отменено.")
     await callback.answer("Отменено")
@@ -907,7 +893,6 @@ async def receive_media(message: Message, state: FSMContext):
 async def media_expected(message: Message):
     if not is_admin(message.from_user.id):
         return
-
     await message.answer(
         "Пожалуйста, отправь именно фотографию или видео через Telegram "
         "или нажми /cancel для отмены."
@@ -1008,11 +993,92 @@ async def _run_moderation(item, bot):
         return "error", reason
 
 
+@dp.callback_query(F.data.startswith("regenerate:"))
+async def regenerate_draft(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    draft_id = int(callback.data.split(":")[1])
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    if not item or item["status"] != "pending":
+        await callback.answer("Черновик уже обработан.", show_alert=True)
+        return
+
+    if item["ai_status"] != "manual":
+        await callback.answer(
+            "Перегенерация доступна только для черновиков с ручной редактурой.",
+            show_alert=True,
+        )
+        return
+
+    await callback.answer("Отправляю в Gemini…")
+
+    from .ai_editor import preprocess_text, rewrite_news
+
+    source_title = item["title"]
+    if source_title.startswith(MANUAL_TITLE_PREFIX):
+        source_title = source_title[len(MANUAL_TITLE_PREFIX):].strip()
+
+    source_body = item["body"]
+    category = item["category"] or "Новости"
+    source_url = item["source_url"] or ""
+
+    try:
+        new_title, new_body = await asyncio.to_thread(
+            rewrite_news,
+            title=preprocess_text(source_title),
+            body=preprocess_text(source_body[:10000]),
+            category=category,
+            source_url=source_url,
+        )
+    except Exception as error:
+        await callback.message.answer(
+            f"⚠️ Gemini снова не справился: {type(error).__name__}: {str(error)[:200]}\n\n"
+            "Можно отредактировать вручную кнопкой «✏️ Редактировать»."
+        )
+        return
+
+    saved = await asyncio.to_thread(
+        update_draft_fields,
+        draft_id,
+        new_title[:250],
+        new_body[:3500],
+        source_url,
+    )
+
+    if not saved:
+        await callback.message.answer("Черновик уже обработан. Изменения не сохранены.")
+        return
+
+    await asyncio.to_thread(set_ai_status, draft_id, "gemini")
+
+    fresh = await asyncio.to_thread(get_draft, draft_id)
+
+    try:
+        await callback.message.edit_text(
+            "<b>🔄 Перегенерировано через Gemini</b>\n\n" + draft_message(fresh),
+            reply_markup=draft_keyboard(fresh),
+            disable_web_page_preview=True,
+            parse_mode="HTML",
+        )
+    except Exception as edit_error:
+        print(f"Не удалось обновить карточку после перегенерации: {edit_error}")
+        await callback.message.answer(
+            "<b>🔄 Перегенерировано через Gemini</b>\n\n" + draft_message(fresh),
+            reply_markup=draft_keyboard(fresh),
+            disable_web_page_preview=True,
+            parse_mode="HTML",
+        )
+
+
 @dp.callback_query(F.data.startswith("moderate:"))
 async def moderate_draft_callback(callback: CallbackQuery, bot: Bot):
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
+
     draft_id = int(callback.data.split(":")[1])
     item = await asyncio.to_thread(get_draft, draft_id)
     if not item or item["status"] != "pending":
@@ -1029,11 +1095,18 @@ async def moderate_draft_callback(callback: CallbackQuery, bot: Bot):
         parse_mode="HTML",
     )
     if status == "green":
-        await callback.message.answer("🟢 Явных рисков не обнаружено. Для публикации нажми «Опубликовать».")
+        await callback.message.answer(
+            "🟢 Явных рисков не обнаружено. Для публикации нажми «Опубликовать»."
+        )
     elif status == "yellow":
-        await callback.message.answer("🟡 Нужна твоя проверка. Публикация возможна только отдельным подтверждением жёлтого статуса.")
+        await callback.message.answer(
+            "🟡 Нужна твоя проверка. Публикация возможна только отдельным "
+            "подтверждением жёлтого статуса."
+        )
     elif status == "red":
-        await callback.message.answer("🔴 Публикация заблокирована. Исправь материал и запусти проверку заново.")
+        await callback.message.answer(
+            "🔴 Публикация заблокирована. Исправь материал и запусти проверку заново."
+        )
     else:
         await callback.message.answer(
             f"⚠️ Проверка не удалась.\n\n"
@@ -1052,16 +1125,29 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
     if item["module"] != "news":
         moderation_status = "green"
     if moderation_status in {"unchecked", "error"}:
-        await callback.answer("Сначала выполни успешную модерацию кнопкой «Проверить материал».", show_alert=True)
+        await callback.answer(
+            "Сначала выполни успешную модерацию кнопкой «Проверить материал».",
+            show_alert=True,
+        )
         return
     if moderation_status == "red":
-        await callback.answer("Публикация заблокирована красным статусом. Исправь материал и проверь заново.", show_alert=True)
+        await callback.answer(
+            "Публикация заблокирована красным статусом. "
+            "Исправь материал и проверь заново.",
+            show_alert=True,
+        )
         return
     if moderation_status == "yellow" and not allow_yellow:
-        await callback.answer("Нужна ручная проверка. Используй отдельную кнопку подтверждения жёлтого статуса.", show_alert=True)
+        await callback.answer(
+            "Нужна ручная проверка. Используй отдельную кнопку подтверждения "
+            "жёлтого статуса.",
+            show_alert=True,
+        )
         return
     if moderation_status == "green" and allow_yellow:
-        await callback.answer("У этого материала зелёный статус. Используй обычную публикацию.")
+        await callback.answer(
+            "У этого материала зелёный статус. Используй обычную публикацию."
+        )
         return
 
     target = settings.news_channel_id if item["module"] == "news" else settings.sports_channel_id
@@ -1093,11 +1179,15 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
                         supports_streaming=True,
                     )
             except Exception as media_error:
-                print(f"Не удалось отправить медиа ({kind}): {media_error}. Публикую текстом.")
+                print(
+                    f"Не удалось отправить медиа ({kind}): {media_error}. "
+                    f"Публикую текстом."
+                )
                 post_text = format_news(item["title"], item["body"], item["module"])
                 if len(post_text) > 4096:
                     await callback.answer(
-                        "Медиа не удалось отправить, а текст длиннее 4096 символов. Сократи текст.",
+                        "Медиа не удалось отправить, а текст длиннее 4096 символов. "
+                        "Сократи текст.",
                         show_alert=True,
                     )
                     return
@@ -1108,7 +1198,11 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
         else:
             post_text = format_news(item["title"], item["body"], item["module"])
             if len(post_text) > 4096:
-                await callback.answer("Текст длиннее лимита Telegram (4096 символов). Сократи его перед публикацией.", show_alert=True)
+                await callback.answer(
+                    "Текст длиннее лимита Telegram (4096 символов). "
+                    "Сократи его перед публикацией.",
+                    show_alert=True,
+                )
                 return
             await bot.send_message(
                 chat_id=target,
@@ -1142,7 +1236,10 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
 
         await callback.answer("Опубликовано")
     except Exception as error:
-        await callback.answer(f"Ошибка публикации: {str(error)[:150]}", show_alert=True)
+        await callback.answer(
+            f"Ошибка публикации: {str(error)[:150]}",
+            show_alert=True,
+        )
 
 
 @dp.callback_query(F.data.startswith("approve_yellow:"))
@@ -1173,7 +1270,8 @@ async def preview_draft(callback: CallbackQuery, bot: Bot):
             if caption is None:
                 await callback.answer(
                     "Не удалось уместить заголовок, целое предложение и подпись канала "
-                    "в лимит подписи Telegram (1024 символа). Сократи заголовок или текст.",
+                    "в лимит подписи Telegram (1024 символа). "
+                    "Сократи заголовок или текст.",
                     show_alert=True,
                 )
                 return
@@ -1254,7 +1352,6 @@ async def reject(callback: CallbackQuery):
 async def run_bot():
     if not settings.bot_token:
         raise RuntimeError("Не задан BOT_TOKEN в файле .env")
-
     if not settings.admin_user_id:
         raise RuntimeError("Не задан ADMIN_USER_ID в файле .env")
 
