@@ -392,6 +392,24 @@ def draft_keyboard(item):
     )
 
 
+def preview_keyboard(item):
+    """Same as draft_keyboard but without the «Предпросмотр» button.
+
+    Used under the preview message so the admin can publish, edit, attach media,
+    or reject right from the preview without looping back into preview again.
+    """
+    base = draft_keyboard(item)
+    rows = []
+    for row in base.inline_keyboard:
+        filtered = [
+            btn for btn in row
+            if not (getattr(btn, "callback_data", None) or "").startswith("preview:")
+        ]
+        if filtered:
+            rows.append(filtered)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def show_pending(message):
     summary = await asyncio.to_thread(get_queue_summary)
     drafts = await asyncio.to_thread(list_pending, 10)
@@ -1221,12 +1239,17 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
 
         fresh = await asyncio.to_thread(get_draft, draft_id)
         try:
-            await callback.message.edit_text(
-                draft_message(fresh),
-                reply_markup=None,
-                disable_web_page_preview=True,
-                parse_mode="HTML",
-            )
+            if callback.message.caption is not None:
+                # Медиа-сообщение (например, предпросмотр с фото/видео):
+                # просто снимаем кнопки — подпись оставляем как была.
+                await callback.message.edit_reply_markup(reply_markup=None)
+            else:
+                await callback.message.edit_text(
+                    draft_message(fresh),
+                    reply_markup=None,
+                    disable_web_page_preview=True,
+                    parse_mode="HTML",
+                )
         except Exception as edit_error:
             print(f"Не удалось обновить карточку после публикации: {edit_error}")
             try:
@@ -1264,6 +1287,8 @@ async def preview_draft(callback: CallbackQuery, bot: Bot):
         await callback.answer("Черновик уже обработан.", show_alert=True)
         return
 
+    keyboard = preview_keyboard(item)
+
     try:
         if has_draft_media(item):
             caption = make_media_caption(item["title"], item["body"], item["module"])
@@ -1280,12 +1305,14 @@ async def preview_draft(callback: CallbackQuery, bot: Bot):
                 await bot.send_photo(
                     chat_id=callback.from_user.id, photo=media,
                     caption=caption, parse_mode="HTML",
+                    reply_markup=keyboard,
                 )
             else:
                 await bot.send_video(
                     chat_id=callback.from_user.id, video=media,
                     caption=caption, parse_mode="HTML",
                     supports_streaming=True,
+                    reply_markup=keyboard,
                 )
         else:
             post_text = format_news(item["title"], item["body"], item["module"])
@@ -1294,9 +1321,10 @@ async def preview_draft(callback: CallbackQuery, bot: Bot):
                 text=post_text,
                 parse_mode="HTML",
                 disable_web_page_preview=True,
+                reply_markup=keyboard,
             )
 
-        await callback.answer("Предпросмотр отправлен в одном сообщении.")
+        await callback.answer("Предпросмотр отправлен. Кнопки — под сообщением.")
     except Exception as error:
         await callback.answer(
             f"Не удалось показать предпросмотр: {str(error)[:120]}",
@@ -1333,12 +1361,15 @@ async def reject(callback: CallbackQuery):
 
     fresh = await asyncio.to_thread(get_draft, draft_id)
     try:
-        await callback.message.edit_text(
-            draft_message(fresh),
-            reply_markup=None,
-            disable_web_page_preview=True,
-            parse_mode="HTML",
-        )
+        if callback.message.caption is not None:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        else:
+            await callback.message.edit_text(
+                draft_message(fresh),
+                reply_markup=None,
+                disable_web_page_preview=True,
+                parse_mode="HTML",
+            )
     except Exception as edit_error:
         print(f"Не удалось обновить карточку после отклонения: {edit_error}")
         try:
