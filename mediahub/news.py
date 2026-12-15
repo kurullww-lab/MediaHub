@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import feedparser
 import requests
 
-from .ai_editor import rewrite_news
+from .ai_editor import preprocess_text, rewrite_news
 from .config import settings
 from .db import (
     add_draft,
@@ -19,20 +19,9 @@ from .db import (
 )
 
 TRACKING_PARAMS = {
-    "utm_source",
-    "utm_medium",
-    "utm_campaign",
-    "utm_term",
-    "utm_content",
-    "utm_id",
-    "utm_name",
-    "fbclid",
-    "gclid",
-    "yclid",
-    "ymclid",
-    "from",
-    "ref",
-    "source",
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "utm_id", "utm_name", "fbclid", "gclid", "yclid", "ymclid",
+    "from", "ref", "source",
 }
 
 STOP_WORDS = {
@@ -167,8 +156,8 @@ def collect_news():
                     f"ИИ-редактура не выполнена для {effective_url}: "
                     f"{type(error).__name__}: {str(error)[:200]}"
                 )
-                new_title = f"⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА: {title}"
-                new_body = original_body[:3500]
+                new_title = f"⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА: {preprocess_text(title)}"
+                new_body = preprocess_text(original_body[:3500])
                 ai_status = "manual"
 
             final_fingerprint = build_fingerprint(new_title, new_body) or fingerprint
