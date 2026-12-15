@@ -4,7 +4,7 @@ from pathlib import Path
 
 from telethon import TelegramClient
 
-from .ai_editor import rewrite_news
+from .ai_editor import preprocess_text, rewrite_news
 from .config import settings
 from .db import (
     add_draft,
@@ -29,7 +29,7 @@ CHANNELS = [
 ]
 
 MESSAGES_LIMIT = int(os.getenv("TG_FETCH_LIMIT", "8"))
-MAX_VIDEO_BYTES = 50 * 1024 * 1024  # Bot API upload limit
+MAX_VIDEO_BYTES = 50 * 1024 * 1024
 
 
 async def collect_telegram_news():
@@ -96,8 +96,8 @@ async def collect_telegram_news():
 
                     if has_video:
                         target = media_dir / f"{channel}_{message.id}.mp4"
-                        size = getattr(message, "document", None)
-                        size = getattr(size, "size", None) if size else None
+                        doc = getattr(message, "document", None)
+                        size = getattr(doc, "size", None) if doc else None
                         if size and size > MAX_VIDEO_BYTES:
                             print(
                                 f"Пропуск видео {raw_url}: {size // (1024 * 1024)} МБ "
@@ -149,8 +149,11 @@ async def collect_telegram_news():
                                     f"ИИ-редактура не выполнена для {raw_url}: "
                                     f"{type(error).__name__}: {str(error)[:200]}"
                                 )
-                                new_title = f"⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА: {original_title}"
-                                new_body = original_body[:3500]
+                                new_title = (
+                                    f"⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА: "
+                                    f"{preprocess_text(original_title)}"
+                                )
+                                new_body = preprocess_text(original_body[:3500])
                                 ai_status = "manual"
                         else:
                             new_title = original_title
@@ -187,7 +190,6 @@ async def collect_telegram_news():
                         )
                         created += 1
                     finally:
-                        # If the draft was not persisted (duplicate, error), remove orphan files.
                         still_referenced = False
                         try:
                             from .db import connect
@@ -198,7 +200,7 @@ async def collect_telegram_news():
                                 ).fetchone()
                                 still_referenced = row is not None
                         except Exception:
-                            still_referenced = True  # be conservative on DB errors
+                            still_referenced = True
 
                         if not still_referenced:
                             for path in (photo_path, video_path):
