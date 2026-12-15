@@ -1,5 +1,6 @@
 import asyncio
 import re
+import time
 from html import escape
 from io import BytesIO
 from pathlib import Path
@@ -19,6 +20,13 @@ from aiogram.types import (
     Message,
 )
 
+from .audience_parser import (
+    apply_filters,
+    collect_audience,
+    export_csv,
+    load_raw,
+    save_raw,
+)
 from .config import settings
 from .db import (
     get_daily_stats,
@@ -66,6 +74,10 @@ class EditDraft(StatesGroup):
     waiting_value = State()
     confirming = State()
     waiting_media = State()
+
+
+class AudienceParse(StatesGroup):
+    waiting_target = State()
 
 
 def is_admin(user_id):
@@ -393,11 +405,6 @@ def draft_keyboard(item):
 
 
 def preview_keyboard(item):
-    """Same as draft_keyboard but without the «Предпросмотр» button.
-
-    Used under the preview message so the admin can publish, edit, attach media,
-    or reject right from the preview without looping back into preview again.
-    """
     base = draft_keyboard(item)
     rows = []
     for row in base.inline_keyboard:
@@ -408,6 +415,23 @@ def preview_keyboard(item):
         if filtered:
             rows.append(filtered)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def audience_filter_keyboard(session_id):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Без ботов", callback_data=f"audf:nobots:{session_id}"),
+            InlineKeyboardButton(text="👤 С username", callback_data=f"audf:uname:{session_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="💎 Premium", callback_data=f"audf:premium:{session_id}"),
+            InlineKeyboardButton(text="💬 Активные 2+", callback_data=f"audf:active:{session_id}"),
+        ],
+        [
+            InlineKeyboardButton(text="👑 Админы", callback_data=f"audf:admins:{session_id}"),
+            InlineKeyboardButton(text="🗂 Все", callback_data=f"audf:all:{session_id}"),
+        ],
+    ])
 
 
 async def show_pending(message):
@@ -507,6 +531,7 @@ async def start(message: Message):
         "/queue — показать очередь и сводку\n"
         "/published — последние опубликованные и отклонённые\n"
         "/stats — статистика за день\n"
+        "/audience — собрать аудиторию канала (CSV)\n"
         "/cancel — отменить текущее действие"
     )
 
@@ -561,6 +586,7 @@ async def help_command(message: Message):
         "/published — последние опубликованные и отклонённые\n"
         "/stats — статистика за день\n"
         "/collect — собрать новости сейчас\n"
+        "/audience — собрать аудиторию канала: админы, комментаторы, участники\n"
         "/cancel — отменить текущее действие\n\n"
         "Публикация выполняется только вручную после проверки.",
         parse_mode="HTML",
@@ -625,6 +651,188 @@ async def stats_command(message: Message):
         daily_stats_message(today_stats, yesterday_stats),
         parse_mode="HTML",
     )
+
+
+@dp.message(Command("audience"))
+async def audience_command(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await message.answer("Доступ закрыт.")
+        return
+
+    await state.set_state(AudienceParse.waiting_target)
+    await message.answer(
+        "👥 <b>Сбор аудитории канала</b>\n\n"
+        "Пришли username или ссылку:\n"
+        "• <code>@mash</code>\n"
+        "• <code>https://t.me/mash</code>\n"
+        "• <code>t.me/mash</code>\n\n"
+        "⚠️ <b>Что собирается:</b>\n"
+        "• Для <b>супергрупп</b> — участники (до 5000), админы, комментаторы\n"
+        "• Для <b>broadcast-каналов</b> — только админы и комментаторы обсуждения\n"
+        "  (Telegram не отдаёт список подписчиков канала — это ограничение API)\n\n"
+        "Только публичные данные: id, username, имя, premium, активность в комментариях.\n\n"
+        "Отправь /cancel для отмены.",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(AudienceParse.waiting_target)
+async def audience_receive_target(message: Message, state: FSMContext, bot: Bot):
+    if not is_admin(message.from_user.id):
+        return
+
+    target = (message.text or "").strip()
+    if not target:
+        await message.answer("Пришли ссылку или username.")
+        return
+
+    await state.clear()
+    progress = await message.answer(
+        "⏳ Собираю данные. Для больших каналов это может занять 1–2 минуты…"
+    )
+
+    async with collect_lock:
+        try:
+            entity_summary, users = await asyncio.wait_for(
+                collect_audience(target),
+                timeout=180,
+            )
+        except asyncio.TimeoutError:
+            await progress.edit_text(
+                "⏱ Сбор занял больше 3 минут и был прерван. "
+                "Попробуй канал поменьше или увеличь AUDIENCE_TIMEOUT в .env."
+            )
+            return
+        except Exception as error:
+            await progress.edit_text(
+                f"❌ Не удалось собрать аудиторию:\n"
+                f"<code>{type(error).__name__}: {str(error)[:300]}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+    if not users:
+        await progress.edit_text(
+            f"⚠️ По каналу <b>{escape(entity_summary.get('title', ''))}</b> "
+            "не удалось получить публичных данных.\n\n"
+            "Скорее всего, это broadcast-канал без привязанного обсуждения — "
+            "Telegram не отдаёт список подписчиков таких каналов.",
+            parse_mode="HTML",
+        )
+        return
+
+    export_dir = Path(settings.database_path).parent / "exports"
+    export_dir.mkdir(parents=True, exist_ok=True)
+    session_id = f"aud_{entity_summary['id']}_{int(time.time())}"
+    raw_path = export_dir / f"{session_id}_raw.json"
+    save_raw(users, raw_path)
+
+    csv_path = export_dir / f"{session_id}_all.csv"
+    export_csv(users, csv_path)
+
+    by_source = {}
+    for u in users:
+        by_source[u.source] = by_source.get(u.source, 0) + 1
+    source_lines = "\n".join(
+        f"• {k}: <b>{v}</b>" for k, v in sorted(by_source.items())
+    )
+    bots = sum(1 for u in users if u.is_bot)
+    deleted = sum(1 for u in users if u.is_deleted)
+    premium = sum(1 for u in users if u.is_premium)
+    with_username = sum(1 for u in users if u.username)
+    commenters = sum(1 for u in users if u.source == "commenter")
+
+    summary = (
+        f"✅ <b>Собрано:</b> {escape(entity_summary.get('title', ''))}\n"
+        f"Тип: {'broadcast-канал' if entity_summary['is_broadcast'] else 'супергруппа'}\n"
+        f"Подписчиков (по данным Telegram): "
+        f"<b>{entity_summary.get('participants_count') or '—'}</b>\n"
+        f"Публичных пользователей в выборке: <b>{len(users)}</b>\n\n"
+        f"<b>По источнику:</b>\n{source_lines}\n\n"
+        f"<b>Статистика:</b>\n"
+        f"• С username: <b>{with_username}</b>\n"
+        f"• Premium: <b>{premium}</b>\n"
+        f"• Боты: <b>{bots}</b>\n"
+        f"• Удалённые аккаунты: <b>{deleted}</b>\n"
+        f"• Активные комментаторы: <b>{commenters}</b>"
+    )
+
+    await progress.edit_text(summary, parse_mode="HTML")
+    await bot.send_document(
+        chat_id=message.chat.id,
+        document=FSInputFile(csv_path),
+        caption=f"📎 CSV: все собранные ({len(users)})",
+    )
+    await bot.send_message(
+        chat_id=message.chat.id,
+        text="<b>Фильтры:</b> нажми, чтобы получить уточнённый CSV.",
+        reply_markup=audience_filter_keyboard(session_id),
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data.startswith("audf:"))
+async def audience_filter_apply(callback: CallbackQuery, bot: Bot):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    _, preset, session_id = callback.data.split(":", 2)
+
+    export_dir = Path(settings.database_path).parent / "exports"
+    raw_path = export_dir / f"{session_id}_raw.json"
+
+    if not raw_path.exists():
+        await callback.answer(
+            "Сессия истекла. Собери аудиторию заново: /audience",
+            show_alert=True,
+        )
+        return
+
+    try:
+        users = load_raw(raw_path)
+    except Exception as error:
+        await callback.answer(f"Не удалось прочитать данные: {error}", show_alert=True)
+        return
+
+    if preset == "nobots":
+        filtered = apply_filters(users, exclude_bots=True, exclude_deleted=True)
+        label = "без ботов и удалённых"
+    elif preset == "uname":
+        filtered = apply_filters(users, only_username=True)
+        label = "только с username"
+    elif preset == "premium":
+        filtered = apply_filters(users, only_premium=True)
+        label = "только Premium"
+    elif preset == "active":
+        filtered = apply_filters(users, min_messages=2)
+        label = "активные комментаторы (2+)"
+    elif preset == "admins":
+        filtered = apply_filters(
+            users, sources={"admin"},
+            exclude_bots=False, exclude_deleted=False,
+        )
+        label = "только админы"
+    elif preset == "all":
+        filtered = users
+        label = "все пользователи"
+    else:
+        await callback.answer("Неизвестный фильтр")
+        return
+
+    csv_path = export_dir / f"{session_id}_{preset}.csv"
+    export_csv(filtered, csv_path)
+
+    await bot.send_document(
+        chat_id=callback.from_user.id,
+        document=FSInputFile(csv_path),
+        caption=(
+            f"📎 {label}: <b>{len(filtered)}</b> пользователей\n"
+            f"Всего в выборке: {len(users)}"
+        ),
+        parse_mode="HTML",
+    )
+    await callback.answer(f"Готово: {len(filtered)}")
 
 
 @dp.callback_query(F.data.startswith("edit_source:"))
@@ -1240,8 +1448,6 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
         fresh = await asyncio.to_thread(get_draft, draft_id)
         try:
             if callback.message.caption is not None:
-                # Медиа-сообщение (например, предпросмотр с фото/видео):
-                # просто снимаем кнопки — подпись оставляем как была.
                 await callback.message.edit_reply_markup(reply_markup=None)
             else:
                 await callback.message.edit_text(
@@ -1399,6 +1605,7 @@ async def run_bot():
                     BotCommand(command="published", description="Последние опубликованные/отклонённые"),
                     BotCommand(command="stats", description="Статистика за день"),
                     BotCommand(command="collect", description="Собрать новости сейчас"),
+                    BotCommand(command="audience", description="Собрать аудиторию канала в CSV"),
                     BotCommand(command="cancel", description="Отменить текущее действие"),
                 ])
                 break
