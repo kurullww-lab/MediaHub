@@ -232,6 +232,18 @@ def list_drafts_after(draft_id):
         ).fetchall()
 
 
+def list_recent_processed(limit=20):
+    """Returns the most recently published/rejected drafts (newest first)."""
+    with connect() as conn:
+        return conn.execute(
+            """SELECT * FROM drafts
+            WHERE status IN ('published', 'rejected')
+            ORDER BY COALESCE(published_at, created_at) DESC, id DESC
+            LIMIT ?""",
+            (limit,),
+        ).fetchall()
+
+
 def get_draft(draft_id):
     with connect() as conn:
         return conn.execute(
@@ -240,7 +252,6 @@ def get_draft(draft_id):
 
 
 def update_draft_fields(draft_id, title, body, source_url=""):
-    """Updates title, body, and source_url and invalidates the previous moderation result."""
     with connect() as conn:
         cur = conn.execute(
             """UPDATE drafts
@@ -258,18 +269,16 @@ def update_draft(draft_id, title, body):
     return update_draft_fields(draft_id, title, body, current_source)
 
 
-def _invalidate_moderation(conn, draft_id):
-    conn.execute(
-        """UPDATE drafts
-        SET moderation_status='unchecked', moderation_reason=NULL,
-            moderation_checked_at=NULL
-        WHERE id=? AND status='pending'""",
-        (draft_id,),
-    )
+def set_ai_status(draft_id, ai_status):
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE drafts SET ai_status=? WHERE id=? AND status='pending'",
+            (ai_status, draft_id),
+        )
+        return cur.rowcount > 0
 
 
 def set_draft_photo(draft_id, photo_file_id):
-    """Saves a Bot API photo. Photo and video are mutually exclusive: video is cleared."""
     item = get_draft(draft_id)
     if not item or item["status"] != "pending":
         return False
@@ -306,7 +315,6 @@ def remove_draft_photo(draft_id):
 
 
 def set_draft_video(draft_id, video_file_id):
-    """Saves a Bot API video. Photo and video are mutually exclusive: photo is cleared."""
     item = get_draft(draft_id)
     if not item or item["status"] != "pending":
         return False
@@ -449,14 +457,3 @@ def mark_fingerprint_seen(fingerprint, sample_title=""):
                 sample_title=COALESCE(NULLIF(excluded.sample_title, ''), seen_fingerprints.sample_title)""",
             (fingerprint, sample_title[:250]),
         )
-
-def list_recent_processed(limit=20):
-    """Returns the most recently published/rejected drafts (newest first)."""
-    with connect() as conn:
-        return conn.execute(
-            """SELECT * FROM drafts
-            WHERE status IN ('published', 'rejected')
-            ORDER BY COALESCE(published_at, created_at) DESC, id DESC
-            LIMIT ?""",
-            (limit,),
-        ).fetchall()        
