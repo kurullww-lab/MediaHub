@@ -38,7 +38,11 @@ def init_db():
             is_ad INTEGER NOT NULL DEFAULT 0,
             ad_reason TEXT,
             ad_source TEXT,
-            ad_checked_at TEXT
+            ad_checked_at TEXT,
+            quality_score REAL,
+            quality_reason TEXT,
+            quality_scored_at TEXT,
+            autopublish_checked_at TEXT
         )""")
 
         columns = {
@@ -59,6 +63,10 @@ def init_db():
             "ad_reason": "TEXT",
             "ad_source": "TEXT",
             "ad_checked_at": "TEXT",
+            "quality_score": "REAL",
+            "quality_reason": "TEXT",
+            "quality_scored_at": "TEXT",
+            "autopublish_checked_at": "TEXT",
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -86,6 +94,20 @@ def init_db():
             seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
 
+        conn.execute("""CREATE TABLE IF NOT EXISTS autopublish_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            draft_id INTEGER,
+            decision TEXT NOT NULL,
+            reason TEXT,
+            confidence REAL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+
+        conn.execute("""CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )""")
+
 
 def add_draft(
     module,
@@ -105,15 +127,8 @@ def add_draft(
              content_fingerprint, photo_path, video_path)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                module,
-                title,
-                body,
-                source_url,
-                category,
-                ai_status,
-                content_fingerprint,
-                photo_path,
-                video_path,
+                module, title, body, source_url, category, ai_status,
+                content_fingerprint, photo_path, video_path,
             ),
         )
         return cur.lastrowid
@@ -263,7 +278,8 @@ def update_draft_fields(draft_id, title, body, source_url=""):
         cur = conn.execute(
             """UPDATE drafts
             SET title=?, body=?, source_url=?, moderation_status='unchecked',
-                moderation_reason=NULL, moderation_checked_at=NULL
+                moderation_reason=NULL, moderation_checked_at=NULL,
+                autopublish_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (title, body, source_url, draft_id),
         )
@@ -279,7 +295,9 @@ def update_draft(draft_id, title, body):
 def set_ai_status(draft_id, ai_status):
     with connect() as conn:
         cur = conn.execute(
-            "UPDATE drafts SET ai_status=? WHERE id=? AND status='pending'",
+            """UPDATE drafts
+            SET ai_status=?, autopublish_checked_at=NULL
+            WHERE id=? AND status='pending'""",
             (ai_status, draft_id),
         )
         return cur.rowcount > 0
@@ -297,7 +315,7 @@ def set_draft_photo(draft_id, photo_file_id):
             SET photo_file_id=?, photo_path=NULL,
                 video_file_id=NULL, video_path=NULL,
                 moderation_status='unchecked', moderation_reason=NULL,
-                moderation_checked_at=NULL
+                moderation_checked_at=NULL, autopublish_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (photo_file_id, draft_id),
         )
@@ -314,7 +332,7 @@ def remove_draft_photo(draft_id):
             """UPDATE drafts
             SET photo_file_id=NULL, photo_path=NULL,
                 moderation_status='unchecked', moderation_reason=NULL,
-                moderation_checked_at=NULL
+                moderation_checked_at=NULL, autopublish_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (draft_id,),
         )
@@ -333,7 +351,7 @@ def set_draft_video(draft_id, video_file_id):
             SET video_file_id=?, video_path=NULL,
                 photo_file_id=NULL, photo_path=NULL,
                 moderation_status='unchecked', moderation_reason=NULL,
-                moderation_checked_at=NULL
+                moderation_checked_at=NULL, autopublish_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (video_file_id, draft_id),
         )
@@ -350,7 +368,7 @@ def remove_draft_video(draft_id):
             """UPDATE drafts
             SET video_file_id=NULL, video_path=NULL,
                 moderation_status='unchecked', moderation_reason=NULL,
-                moderation_checked_at=NULL
+                moderation_checked_at=NULL, autopublish_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (draft_id,),
         )
@@ -370,7 +388,7 @@ def remove_draft_media(draft_id):
             SET photo_file_id=NULL, photo_path=NULL,
                 video_file_id=NULL, video_path=NULL,
                 moderation_status='unchecked', moderation_reason=NULL,
-                moderation_checked_at=NULL
+                moderation_checked_at=NULL, autopublish_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (draft_id,),
         )
@@ -388,7 +406,8 @@ def set_moderation_result(draft_id, status, reason):
         cur = conn.execute(
             """UPDATE drafts
             SET moderation_status=?, moderation_reason=?,
-                moderation_checked_at=CURRENT_TIMESTAMP
+                moderation_checked_at=CURRENT_TIMESTAMP,
+                autopublish_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (status, reason, draft_id),
         )
@@ -400,7 +419,8 @@ def set_ad_result(draft_id, is_ad, reason, source):
         cur = conn.execute(
             """UPDATE drafts
             SET is_ad=?, ad_reason=?, ad_source=?,
-                ad_checked_at=CURRENT_TIMESTAMP
+                ad_checked_at=CURRENT_TIMESTAMP,
+                autopublish_checked_at=NULL
             WHERE id=?""",
             (1 if is_ad else 0, (reason or "")[:500], source, draft_id),
         )
@@ -412,7 +432,8 @@ def clear_ad_flag(draft_id):
         cur = conn.execute(
             """UPDATE drafts
             SET is_ad=0, ad_reason='Помечено как «не реклама» вручную',
-                ad_source='manual', ad_checked_at=CURRENT_TIMESTAMP
+                ad_source='manual', ad_checked_at=CURRENT_TIMESTAMP,
+                autopublish_checked_at=NULL
             WHERE id=? AND status='pending'""",
             (draft_id,),
         )
@@ -425,6 +446,105 @@ def count_pending_ads():
             "SELECT COUNT(*) AS cnt FROM drafts WHERE status='pending' AND is_ad=1"
         ).fetchone()
         return row["cnt"] or 0
+
+
+def set_draft_quality(draft_id, score, reason):
+    with connect() as conn:
+        conn.execute(
+            """UPDATE drafts
+            SET quality_score=?, quality_reason=?, quality_scored_at=CURRENT_TIMESTAMP
+            WHERE id=?""",
+            (score, (reason or "")[:400], draft_id),
+        )
+
+
+def mark_autopublish_checked(draft_id):
+    with connect() as conn:
+        conn.execute(
+            "UPDATE drafts SET autopublish_checked_at=CURRENT_TIMESTAMP WHERE id=?",
+            (draft_id,),
+        )
+
+
+def reset_autopublish_checks():
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET autopublish_checked_at=NULL
+            WHERE status='pending' AND module='news'"""
+        )
+        return cur.rowcount
+
+
+def count_autopublished_since(hours=1):
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT COUNT(*) AS cnt FROM autopublish_log
+            WHERE decision='published'
+              AND datetime(created_at) >= datetime('now', ?)""",
+            (f"-{int(hours)} hours",),
+        ).fetchone()
+        return row["cnt"] or 0
+
+
+def count_autopublished_today():
+    with connect() as conn:
+        row = conn.execute(
+            """SELECT COUNT(*) AS cnt FROM autopublish_log
+            WHERE decision='published'
+              AND date(created_at) = date('now')"""
+        ).fetchone()
+        return row["cnt"] or 0
+
+
+def list_autopublish_candidates(limit=10):
+    with connect() as conn:
+        return conn.execute(
+            """SELECT * FROM drafts
+            WHERE status='pending'
+              AND module='news'
+              AND is_ad=0
+              AND moderation_status='green'
+              AND ai_status='gemini'
+              AND autopublish_checked_at IS NULL
+            ORDER BY id ASC
+            LIMIT ?""",
+            (limit,),
+        ).fetchall()
+
+
+def log_autopublish(draft_id, decision, reason, confidence=0.0):
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO autopublish_log(draft_id, decision, reason, confidence)
+            VALUES (?, ?, ?, ?)""",
+            (draft_id, decision, (reason or "")[:500], confidence),
+        )
+
+
+def list_autopublish_log(limit=20):
+    with connect() as conn:
+        return conn.execute(
+            "SELECT * FROM autopublish_log ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+
+def get_setting(key, default=None):
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT value FROM app_settings WHERE key=?", (key,)
+        ).fetchone()
+        return row["value"] if row and row["value"] is not None else default
+
+
+def set_setting(key, value):
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO app_settings(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (key, value),
+        )
 
 
 def set_status(draft_id, status):
