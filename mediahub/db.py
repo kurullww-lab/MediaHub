@@ -34,7 +34,11 @@ def init_db():
             moderation_status TEXT NOT NULL DEFAULT 'unchecked',
             moderation_reason TEXT,
             moderation_checked_at TEXT,
-            content_fingerprint TEXT
+            content_fingerprint TEXT,
+            is_ad INTEGER NOT NULL DEFAULT 0,
+            ad_reason TEXT,
+            ad_source TEXT,
+            ad_checked_at TEXT
         )""")
 
         columns = {
@@ -51,6 +55,10 @@ def init_db():
             "moderation_reason": "TEXT",
             "moderation_checked_at": "TEXT",
             "content_fingerprint": "TEXT",
+            "is_ad": "INTEGER NOT NULL DEFAULT 0",
+            "ad_reason": "TEXT",
+            "ad_source": "TEXT",
+            "ad_checked_at": "TEXT",
         }
         for name, definition in migrations.items():
             if name not in columns:
@@ -233,7 +241,6 @@ def list_drafts_after(draft_id):
 
 
 def list_recent_processed(limit=20):
-    """Returns the most recently published/rejected drafts (newest first)."""
     with connect() as conn:
         return conn.execute(
             """SELECT * FROM drafts
@@ -388,8 +395,39 @@ def set_moderation_result(draft_id, status, reason):
         return cur.rowcount > 0
 
 
+def set_ad_result(draft_id, is_ad, reason, source):
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET is_ad=?, ad_reason=?, ad_source=?,
+                ad_checked_at=CURRENT_TIMESTAMP
+            WHERE id=?""",
+            (1 if is_ad else 0, (reason or "")[:500], source, draft_id),
+        )
+        return cur.rowcount > 0
+
+
+def clear_ad_flag(draft_id):
+    with connect() as conn:
+        cur = conn.execute(
+            """UPDATE drafts
+            SET is_ad=0, ad_reason='Помечено как «не реклама» вручную',
+                ad_source='manual', ad_checked_at=CURRENT_TIMESTAMP
+            WHERE id=? AND status='pending'""",
+            (draft_id,),
+        )
+        return cur.rowcount > 0
+
+
+def count_pending_ads():
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM drafts WHERE status='pending' AND is_ad=1"
+        ).fetchone()
+        return row["cnt"] or 0
+
+
 def set_status(draft_id, status):
-    """Atomically transitions a pending draft. Prevents double publish/reject."""
     with connect() as conn:
         if status == "published":
             cur = conn.execute(
