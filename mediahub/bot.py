@@ -1117,4 +1117,641 @@ async def save_edit(callback: CallbackQuery, state: FSMContext):
     item = await asyncio.to_thread(get_draft, draft_id)
     if item:
         await callback.message.edit_text(
-            "<
+            "<b>Изменённый черновик:</b>\n\n" + draft_message(item),
+            reply_markup=draft_keyboard(item),
+            disable_web_page_preview=True,
+            parse_mode="HTML",
+        )
+    else:
+        await callback.message.edit_reply_markup(reply_markup=None)
+
+    await callback.answer("Изменения сохранены.")
+
+
+@dp.callback_query(F.data == "cancel_edit")
+async def cancel_edit(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await state.clear()
+    await callback.message.edit_text("Редактирование отменено.")
+    await callback.answer("Отменено")
+
+
+@dp.callback_query(F.data.startswith("media:add:"))
+async def begin_media_upload(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    draft_id = int(callback.data.split(":")[2])
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    if not item or item["status"] != "pending":
+        await callback.answer("Черновик уже обработан.", show_alert=True)
+        return
+
+    await state.set_state(EditDraft.waiting_media)
+    await state.update_data(draft_id=draft_id)
+
+    await callback.message.answer(
+        f"📎 Отправь фотографию или видео для черновика #{draft_id}.\n\n"
+        "Фото — обычным фото, видео — обычным видео. "
+        "Фото и видео взаимоисключающие: новое заменит предыдущее.",
+        reply_markup=media_cancel_keyboard(),
+    )
+    await callback.answer()
+
+
+@dp.message(EditDraft.waiting_media, F.photo | F.video)
+async def receive_media(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+
+    data = await state.get_data()
+    draft_id = data.get("draft_id")
+
+    if not draft_id:
+        await state.clear()
+        await message.answer("Не удалось определить черновик. Попробуй ещё раз.")
+        return
+
+    item = await asyncio.to_thread(get_draft, draft_id)
+    if not item or item["status"] != "pending":
+        await state.clear()
+        await message.answer("Этот черновик уже обработан.")
+        return
+
+    if message.video:
+        file_id = message.video.file_id
+        saved = await asyncio.to_thread(set_draft_video, draft_id, file_id)
+        kind = "видео"
+    elif message.photo:
+        file_id = message.photo[-1].file_id
+        saved = await asyncio.to_thread(set_draft_photo, draft_id, file_id)
+        kind = "фотография"
+    else:
+        await message.answer("Ожидалось фото или видео.")
+        return
+
+    await state.clear()
+
+    if not saved:
+        await message.answer("Не удалось сохранить медиа: черновик уже обработан.")
+        return
+
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    await message.answer(
+        f"✅ {kind.capitalize()} прикреплено.\n\n" + draft_message(item),
+        reply_markup=draft_keyboard(item),
+        disable_web_page_preview=True,
+        parse_mode="HTML",
+    )
+
+
+@dp.message(EditDraft.waiting_media)
+async def media_expected(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "Пожалуйста, отправь именно фотографию или видео через Telegram "
+        "или нажми /cancel для отмены."
+    )
+
+
+@dp.callback_query(F.data == "cancel_media")
+async def cancel_media(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    data = await state.get_data()
+    draft_id = data.get("draft_id")
+    await state.clear()
+    await callback.message.edit_reply_markup(reply_markup=None)
+
+    if draft_id:
+        item = await asyncio.to_thread(get_draft, draft_id)
+        if item and item["status"] == "pending":
+            await callback.message.answer(
+                "Добавление медиа отменено.",
+                reply_markup=draft_keyboard(item),
+            )
+        else:
+            await callback.message.answer("Добавление медиа отменено.")
+    else:
+        await callback.message.answer("Добавление медиа отменено.")
+
+    await callback.answer("Отменено")
+
+
+@dp.callback_query(F.data.startswith("media:remove:"))
+async def remove_media(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    draft_id = int(callback.data.split(":")[2])
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    if not item or item["status"] != "pending":
+        await callback.answer("Черновик уже обработан.", show_alert=True)
+        return
+
+    if not has_draft_media(item):
+        await callback.answer("У черновика нет медиа.")
+        return
+
+    removed = await asyncio.to_thread(remove_draft_media, draft_id)
+
+    if not removed:
+        await callback.answer("Не удалось удалить медиа.", show_alert=True)
+        return
+
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    await callback.message.edit_reply_markup(reply_markup=draft_keyboard(item))
+    await callback.message.answer(
+        "🗑 Медиа удалено.\n\n" + draft_message(item),
+        reply_markup=draft_keyboard(item),
+        disable_web_page_preview=True,
+        parse_mode="HTML",
+    )
+    await callback.answer("Медиа удалено")
+
+
+async def _get_photo_bytes(bot, item):
+    if item["photo_path"]:
+        photo_path = Path(item["photo_path"])
+        if not photo_path.is_file():
+            raise FileNotFoundError("Файл фотографии черновика не найден.")
+        return await asyncio.to_thread(photo_path.read_bytes)
+
+    telegram_file = await bot.get_file(item["photo_file_id"])
+    buffer = BytesIO()
+    await bot.download_file(telegram_file.file_path, destination=buffer)
+    return buffer.getvalue()
+
+
+async def _run_moderation(item, bot):
+    try:
+        photo_bytes = None
+        if has_draft_photo(item):
+            photo_bytes = await _get_photo_bytes(bot, item)
+        status, reason, is_ad, ad_reason = await asyncio.to_thread(
+            moderate_content,
+            item["title"],
+            item["body"],
+            photo_bytes,
+            has_draft_video(item),
+        )
+        await asyncio.to_thread(set_moderation_result, item["id"], status, reason)
+        await asyncio.to_thread(set_ad_result, item["id"], is_ad, ad_reason, "llm")
+        return status, reason, is_ad, ad_reason
+    except Exception as error:
+        reason = f"Не удалось выполнить автоматическую проверку: {str(error)[:500]}"
+        await asyncio.to_thread(set_moderation_result, item["id"], "error", reason)
+        return "error", reason, False, ""
+
+
+@dp.callback_query(F.data.startswith("regenerate:"))
+async def regenerate_draft(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    draft_id = int(callback.data.split(":")[1])
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    if not item or item["status"] != "pending":
+        await callback.answer("Черновик уже обработан.", show_alert=True)
+        return
+
+    if item["ai_status"] not in {"manual", "ad_skipped"}:
+        await callback.answer(
+            "Перегенерация доступна только для черновиков с ручной редактурой "
+            "или пропущенных из-за рекламы.",
+            show_alert=True,
+        )
+        return
+
+    await callback.answer("Отправляю в Gemini…")
+
+    from .ai_editor import preprocess_text, rewrite_news
+
+    source_title = item["title"]
+    if source_title.startswith(MANUAL_TITLE_PREFIX):
+        source_title = source_title[len(MANUAL_TITLE_PREFIX):].strip()
+
+    source_body = item["body"]
+    category = item["category"] or "Новости"
+    source_url = item["source_url"] or ""
+
+    try:
+        new_title, new_body = await asyncio.to_thread(
+            rewrite_news,
+            title=preprocess_text(source_title),
+            body=preprocess_text(source_body[:10000]),
+            category=category,
+            source_url=source_url,
+        )
+    except Exception as error:
+        await callback.message.answer(
+            f"⚠️ Gemini снова не справился: {type(error).__name__}: {str(error)[:200]}\n\n"
+            "Можно отредактировать вручную кнопкой «✏️ Редактировать»."
+        )
+        return
+
+    saved = await asyncio.to_thread(
+        update_draft_fields,
+        draft_id,
+        new_title[:250],
+        new_body[:3500],
+        source_url,
+    )
+
+    if not saved:
+        await callback.message.answer("Черновик уже обработан. Изменения не сохранены.")
+        return
+
+    await asyncio.to_thread(set_ai_status, draft_id, "gemini")
+
+    if item["is_ad"]:
+        await asyncio.to_thread(
+            set_ad_result, draft_id, False,
+            "Сброшено при перегенерации через Gemini", "manual",
+        )
+
+    fresh = await asyncio.to_thread(get_draft, draft_id)
+
+    try:
+        await callback.message.edit_text(
+            "<b>🔄 Перегенерировано через Gemini</b>\n\n" + draft_message(fresh),
+            reply_markup=draft_keyboard(fresh),
+            disable_web_page_preview=True,
+            parse_mode="HTML",
+        )
+    except Exception as edit_error:
+        print(f"Не удалось обновить карточку после перегенерации: {edit_error}")
+        await callback.message.answer(
+            "<b>🔄 Перегенерировано через Gemini</b>\n\n" + draft_message(fresh),
+            reply_markup=draft_keyboard(fresh),
+            disable_web_page_preview=True,
+            parse_mode="HTML",
+        )
+
+
+@dp.callback_query(F.data.startswith("moderate:"))
+async def moderate_draft_callback(callback: CallbackQuery, bot: Bot):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    draft_id = int(callback.data.split(":")[1])
+    item = await asyncio.to_thread(get_draft, draft_id)
+    if not item or item["status"] != "pending":
+        await callback.answer("Черновик уже обработан.", show_alert=True)
+        return
+
+    await callback.answer("Проверяю текст и медиа…")
+    status, reason, is_ad, ad_reason = await _run_moderation(item, bot)
+    item = await asyncio.to_thread(get_draft, draft_id)
+    await callback.message.answer(
+        "<b>Результат модерации</b>\n\n" + draft_message(item),
+        reply_markup=draft_keyboard(item),
+        disable_web_page_preview=True,
+        parse_mode="HTML",
+    )
+    if is_ad:
+        await callback.message.answer(
+            f"🛑 <b>Обнаружена реклама:</b> {escape(ad_reason or 'без пояснения')}\n\n"
+            "Публикация заблокирована. Если это ошибка — нажми «🔓 Это не реклама».",
+            parse_mode="HTML",
+        )
+    if status == "green":
+        await callback.message.answer(
+            "🟢 Явных рисков не обнаружено. Для публикации нажми «Опубликовать»."
+        )
+    elif status == "yellow":
+        await callback.message.answer(
+            "🟡 Нужна твоя проверка. Публикация возможна только отдельным "
+            "подтверждением жёлтого статуса."
+        )
+    elif status == "red":
+        await callback.message.answer(
+            "🔴 Публикация заблокирована. Исправь материал и запусти проверку заново."
+        )
+    else:
+        await callback.message.answer(
+            f"⚠️ Проверка не удалась.\n\n"
+            f"Причина: {reason}\n\n"
+            f"Публикация заблокирована до успешной проверки."
+        )
+
+
+async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: int, allow_yellow=False):
+    item = await asyncio.to_thread(get_draft, draft_id)
+    if not item or item["status"] != "pending":
+        await callback.answer("Черновик уже обработан.", show_alert=True)
+        return
+
+    if item["is_ad"]:
+        await callback.answer(
+            "🛑 Материал помечен как реклама. "
+            "Если это ошибка — нажми «🔓 Это не реклама», затем опубликуй.",
+            show_alert=True,
+        )
+        return
+
+    moderation_status = item["moderation_status"] or "unchecked"
+    if item["module"] != "news":
+        moderation_status = "green"
+    if moderation_status in {"unchecked", "error"}:
+        await callback.answer(
+            "Сначала выполни успешную модерацию кнопкой «Проверить материал».",
+            show_alert=True,
+        )
+        return
+    if moderation_status == "red":
+        await callback.answer(
+            "Публикация заблокирована красным статусом. "
+            "Исправь материал и проверь заново.",
+            show_alert=True,
+        )
+        return
+    if moderation_status == "yellow" and not allow_yellow:
+        await callback.answer(
+            "Нужна ручная проверка. Используй отдельную кнопку подтверждения "
+            "жёлтого статуса.",
+            show_alert=True,
+        )
+        return
+    if moderation_status == "green" and allow_yellow:
+        await callback.answer(
+            "У этого материала зелёный статус. Используй обычную публикацию."
+        )
+        return
+
+    target = settings.news_channel_id if item["module"] == "news" else settings.sports_channel_id
+    if not target:
+        await callback.answer("Не задан ID канала в .env", show_alert=True)
+        return
+
+    try:
+        if has_draft_media(item):
+            caption = make_media_caption(item["title"], item["body"], item["module"])
+            if caption is None:
+                await callback.answer(
+                    "Не удалось уместить заголовок, целое предложение и подпись канала "
+                    "в лимит подписи Telegram (1024 символа). Сократи текст.",
+                    show_alert=True,
+                )
+                return
+            media, kind = draft_media_input(item)
+            try:
+                if kind == "photo":
+                    await bot.send_photo(
+                        chat_id=target, photo=media,
+                        caption=caption, parse_mode="HTML",
+                    )
+                else:
+                    await bot.send_video(
+                        chat_id=target, video=media,
+                        caption=caption, parse_mode="HTML",
+                        supports_streaming=True,
+                    )
+            except Exception as media_error:
+                print(
+                    f"Не удалось отправить медиа ({kind}): {media_error}. "
+                    f"Публикую текстом."
+                )
+                post_text = format_news(item["title"], item["body"], item["module"])
+                if len(post_text) > 4096:
+                    await callback.answer(
+                        "Медиа не удалось отправить, а текст длиннее 4096 символов. "
+                        "Сократи текст.",
+                        show_alert=True,
+                    )
+                    return
+                await bot.send_message(
+                    chat_id=target, text=post_text,
+                    disable_web_page_preview=True, parse_mode="HTML",
+                )
+        else:
+            post_text = format_news(item["title"], item["body"], item["module"])
+            if len(post_text) > 4096:
+                await callback.answer(
+                    "Текст длиннее лимита Telegram (4096 символов). "
+                    "Сократи его перед публикацией.",
+                    show_alert=True,
+                )
+                return
+            await bot.send_message(
+                chat_id=target,
+                text=post_text,
+                disable_web_page_preview=True,
+                parse_mode="HTML",
+            )
+
+        published = await asyncio.to_thread(set_status, draft_id, "published")
+        if not published:
+            await callback.answer(
+                "Черновик уже был обработан другим действием. Публикация не выполнена.",
+                show_alert=True,
+            )
+            return
+
+        fresh = await asyncio.to_thread(get_draft, draft_id)
+        try:
+            if callback.message.caption is not None:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            else:
+                await callback.message.edit_text(
+                    draft_message(fresh),
+                    reply_markup=None,
+                    disable_web_page_preview=True,
+                    parse_mode="HTML",
+                )
+        except Exception as edit_error:
+            print(f"Не удалось обновить карточку после публикации: {edit_error}")
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+
+        await callback.answer("Опубликовано")
+    except Exception as error:
+        await callback.answer(
+            f"Ошибка публикации: {str(error)[:150]}",
+            show_alert=True,
+        )
+
+
+@dp.callback_query(F.data.startswith("approve_yellow:"))
+async def approve_yellow(callback: CallbackQuery, bot: Bot):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    draft_id = int(callback.data.split(":")[1])
+    await _publish_checked_draft(callback, bot, draft_id, allow_yellow=True)
+
+
+@dp.callback_query(F.data.startswith("preview:"))
+async def preview_draft(callback: CallbackQuery, bot: Bot):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    draft_id = int(callback.data.split(":")[1])
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    if not item or item["status"] != "pending":
+        await callback.answer("Черновик уже обработан.", show_alert=True)
+        return
+
+    keyboard = preview_keyboard(item)
+
+    try:
+        if has_draft_media(item):
+            caption = make_media_caption(item["title"], item["body"], item["module"])
+            if caption is None:
+                await callback.answer(
+                    "Не удалось уместить заголовок, целое предложение и подпись канала "
+                    "в лимит подписи Telegram (1024 символа). "
+                    "Сократи заголовок или текст.",
+                    show_alert=True,
+                )
+                return
+            media, kind = draft_media_input(item)
+            if kind == "photo":
+                await bot.send_photo(
+                    chat_id=callback.from_user.id, photo=media,
+                    caption=caption, parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            else:
+                await bot.send_video(
+                    chat_id=callback.from_user.id, video=media,
+                    caption=caption, parse_mode="HTML",
+                    supports_streaming=True,
+                    reply_markup=keyboard,
+                )
+        else:
+            post_text = format_news(item["title"], item["body"], item["module"])
+            await bot.send_message(
+                chat_id=callback.from_user.id,
+                text=post_text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=keyboard,
+            )
+
+        await callback.answer("Предпросмотр отправлен. Кнопки — под сообщением.")
+    except Exception as error:
+        await callback.answer(
+            f"Не удалось показать предпросмотр: {str(error)[:120]}",
+            show_alert=True,
+        )
+
+
+@dp.callback_query(F.data.startswith("approve:"))
+async def approve(callback: CallbackQuery, bot: Bot):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    draft_id = int(callback.data.split(":")[1])
+    await _publish_checked_draft(callback, bot, draft_id)
+
+
+@dp.callback_query(F.data.startswith("reject:"))
+async def reject(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+
+    draft_id = int(callback.data.split(":")[1])
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    if not item or item["status"] != "pending":
+        await callback.answer("Черновик уже обработан.")
+        return
+
+    rejected = await asyncio.to_thread(set_status, draft_id, "rejected")
+    if not rejected:
+        await callback.answer("Черновик уже был обработан другим действием.")
+        return
+
+    fresh = await asyncio.to_thread(get_draft, draft_id)
+    try:
+        if callback.message.caption is not None:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        else:
+            await callback.message.edit_text(
+                draft_message(fresh),
+                reply_markup=None,
+                disable_web_page_preview=True,
+                parse_mode="HTML",
+            )
+    except Exception as edit_error:
+        print(f"Не удалось обновить карточку после отклонения: {edit_error}")
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    await callback.answer("Отклонено")
+
+
+async def run_bot():
+    if not settings.bot_token:
+        raise RuntimeError("Не задан BOT_TOKEN в файле .env")
+    if not settings.admin_user_id:
+        raise RuntimeError("Не задан ADMIN_USER_ID в файле .env")
+
+    bot = Bot(settings.bot_token)
+    monitor_task = None
+
+    try:
+        for attempt in range(1, 6):
+            try:
+                await bot.delete_my_commands(scope=BotCommandScopeDefault())
+
+                try:
+                    await bot.set_my_commands(
+                        [
+                            BotCommand(command="start", description="Запустить MediaHub"),
+                            BotCommand(command="help", description="Список команд и помощь"),
+                            BotCommand(command="queue", description="Показать очередь новостей"),
+                            BotCommand(command="published", description="Последние опубликованные/отклонённые"),
+                            BotCommand(command="stats", description="Статистика за день"),
+                            BotCommand(command="collect", description="Собрать новости сейчас"),
+                            BotCommand(command="audience", description="Собрать аудиторию канала в CSV"),
+                            BotCommand(command="cancel", description="Отменить текущее действие"),
+                        ],
+                        scope=BotCommandScopeChat(chat_id=settings.admin_user_id),
+                    )
+                except Exception as error:
+                    print(f"Не удалось установить меню команд для админа: {error}")
+
+                break
+            except TelegramNetworkError as error:
+                if attempt == 5:
+                    raise
+                wait_seconds = attempt * 3
+                print(
+                    f"Ошибка подключения к Telegram ({error}). "
+                    f"Повтор через {wait_seconds} с..."
+                )
+                await asyncio.sleep(wait_seconds)
+
+        monitor_task = asyncio.create_task(automatic_monitor(bot))
+        await dp.start_polling(bot)
+    finally:
+        if monitor_task is not None:
+            monitor_task.cancel()
+            try:
+                await monitor_task
+            except asyncio.CancelledError:
+                pass
+        await bot.session.close()
