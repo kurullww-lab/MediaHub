@@ -8,6 +8,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import feedparser
 import requests
 
+from .ad_detector import fast_ad_check
 from .ai_editor import preprocess_text, rewrite_news
 from .config import settings
 from .db import (
@@ -15,6 +16,7 @@ from .db import (
     fingerprint_seen,
     mark_fingerprint_seen,
     mark_url_seen,
+    set_ad_result,
     url_seen,
 )
 
@@ -141,6 +143,26 @@ def collect_news():
 
             category = source.get("category", "Новости")
             effective_url = norm_url or raw_url
+
+            is_ad, ad_reason = fast_ad_check(title, original_body)
+            if is_ad:
+                draft_id = add_draft(
+                    "news",
+                    title[:250],
+                    original_body[:3500],
+                    effective_url,
+                    category,
+                    ai_status="ad_skipped",
+                    content_fingerprint=fingerprint,
+                )
+                set_ad_result(draft_id, True, ad_reason, "fast")
+
+                mark_url_seen(raw_url)
+                if norm_url and norm_url != raw_url:
+                    mark_url_seen(norm_url)
+                mark_fingerprint_seen(fingerprint, sample_title=title)
+                created += 1
+                continue
 
             try:
                 new_title, new_body = rewrite_news(
