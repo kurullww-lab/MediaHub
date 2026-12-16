@@ -1,4 +1,5 @@
 import asyncio
+import os
 import re
 import time
 from html import escape
@@ -22,6 +23,8 @@ from aiogram.types import (
     Message,
 )
 
+from .ad_detector import fast_ad_check
+from .ai_editor import preprocess_text, rewrite_news
 from .audience_parser import (
     apply_filters,
     collect_audience,
@@ -29,18 +32,34 @@ from .audience_parser import (
     load_raw,
     save_raw,
 )
+from .autopublish import (
+    MAX_PER_DAY,
+    MAX_PER_HOUR,
+    MIN_CONFIDENCE,
+    evaluate as autopublish_evaluate,
+    get_mode as autopublish_get_mode,
+    log_decision as autopublish_log_decision,
+    rate_limit_reason as autopublish_rate_limit_reason,
+    set_mode as autopublish_set_mode,
+)
 from .config import settings
 from .db import (
+    add_draft,
     clear_ad_flag,
     count_pending_ads,
     get_daily_stats,
     get_draft,
     get_queue_summary,
     latest_draft_id,
+    list_autopublish_candidates,
+    list_autopublish_log,
     list_drafts_after,
     list_pending,
     list_recent_processed,
+    mark_autopublish_checked,
+    mark_fingerprint_seen,
     remove_draft_media,
+    reset_autopublish_checks,
     set_ad_result,
     set_ai_status,
     set_draft_photo,
@@ -50,7 +69,7 @@ from .db import (
     update_draft_fields,
 )
 from .moderation import moderate_content
-from .news import collect_news
+from .news import build_fingerprint, collect_news
 from .sports import create_demo_sports_draft
 from .telegram_news import collect_telegram_news
 
@@ -59,6 +78,7 @@ dp = Dispatcher(storage=MemoryStorage())
 
 COLLECT_INTERVAL = 180
 MAX_NOTIFICATIONS_PER_RUN = 25
+AUTOPUBLISH_INTERVAL = int(os.getenv("AUTOPUBLISH_INTERVAL", "600"))
 collect_lock = asyncio.Lock()
 
 CHANNEL_SIGNATURE_SEPARATOR = "_" * 30
@@ -83,6 +103,10 @@ class EditDraft(StatesGroup):
 
 class AudienceParse(StatesGroup):
     waiting_target = State()
+
+
+class ManualNews(StatesGroup):
+    waiting_content = State()
 
 
 def is_admin(user_id):
@@ -575,11 +599,13 @@ async def start(message: Message):
     await message.answer(
         "MediaHub запущен.\n\n"
         "Автоматическая проверка новостей — каждые 10 минут.\n\n"
+        "/add — добавить новость вручную\n"
         "/collect — собрать новости сейчас\n"
         "/sports — создать демонстрационный спортивный черновик\n"
         "/queue — показать очередь и сводку\n"
         "/published — последние опубликованные и отклонённые\n"
         "/stats — статистика за день\n"
+        "/autopublish — режим автопубликации (off/dry/live)\n"
         "/audience — собрать аудиторию канала (CSV)\n"
         "/cancel — отменить текущее действие"
     )
@@ -631,10 +657,12 @@ async def help_command(message: Message):
         "<b>Команды MediaHub</b>\n\n"
         "/start — запуск и краткая справка\n"
         "/help — список команд\n"
+        "/add — добавить новость вручную (текст, фото, видео, пересыл)\n"
         "/queue — очередь черновиков и сводка статусов\n"
         "/published — последние опубликованные и отклонённые\n"
         "/stats — статистика за день\n"
         "/collect — собрать новости сейчас\n"
+        "/autopublish — авто-публикация зелёных новостей\n"
         "/audience — собрать аудиторию канала: админы, комментаторы, участники\n"
         "/cancel — отменить текущее действие\n\n"
         "Публикация выполняется только вручную после проверки.",
@@ -700,6 +728,76 @@ async def stats_command(message: Message):
         daily_stats_message(today_stats, yesterday_stats),
         parse_mode="HTML",
     )
+
+
+@dp.message(Command("autopublish"))
+async def autopublish_command(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    arg = parts[1].strip().lower() if len(parts) > 1 else ""
+
+    if not arg:
+        mode = await asyncio.to_thread(autopublish_get_mode)
+        log_rows = await asyncio.to_thread(list_autopublish_log, 5)
+        tail = ""
+        if log_rows:
+            tail = "\n\n<b>Последние решения:</b>\n" + "\n".join(
+                f"• #{row['draft_id']} · <code>{escape(row['decision'])}</code> · "
+                f"{escape((row['reason'] or '')[:120])}"
+                for row in log_rows
+            )
+        await message.answer(
+            f"<b>Автопубликация</b>\n"
+            f"Режим: <code>{escape(mode)}</code>\n\n"
+            f"<code>/autopublish off</code> — выключить\n"
+            f"<code>/autopublish dry</code> — тестовый (логирует, не публикует)\n"
+            f"<code>/autopublish live</code> — реальная публикация\n"
+            f"<code>/autopublish log</code> — последние 20 решений\n"
+            f"<code>/autopublish reset</code> — переоценить pending\n\n"
+            f"Порог уверенности: <b>{MIN_CONFIDENCE:.2f}</b>\n"
+            f"Лимиты: <b>{MAX_PER_HOUR}/час</b>, <b>{MAX_PER_DAY}/день</b>"
+            + tail,
+            parse_mode="HTML",
+        )
+        return
+
+    if arg in {"off", "dry", "live"}:
+        await asyncio.to_thread(autopublish_set_mode, arg)
+        await message.answer(
+            f"Режим автопубликации: <b>{arg}</b>", parse_mode="HTML"
+        )
+        return
+
+    if arg == "log":
+        rows = await asyncio.to_thread(list_autopublish_log, 20)
+        if not rows:
+            await message.answer("Журнал автопубликации пуст.")
+            return
+        lines = ["<b>Журнал автопубликации (20)</b>", ""]
+        for row in rows:
+            lines.append(
+                f"#{row['draft_id']} · <code>{escape(row['decision'])}</code>\n"
+                f"  {escape((row['reason'] or '')[:200])}\n"
+                f"  <i>{escape(row['created_at'])}</i>"
+            )
+        text = "\n".join(lines)
+        if len(text) > 3900:
+            text = text[:3900] + "…"
+        await message.answer(text, parse_mode="HTML")
+        return
+
+    if arg == "reset":
+        count = await asyncio.to_thread(reset_autopublish_checks)
+        await message.answer(
+            f"Сброшено отметок автопроверки: <b>{count}</b>.\n"
+            "При следующем цикле эти черновики будут оценены заново.",
+            parse_mode="HTML",
+        )
+        return
+
+    await message.answer("Неизвестный аргумент. Используй: off | dry | live | log | reset")
 
 
 @dp.message(Command("audience"))
@@ -1338,8 +1436,6 @@ async def regenerate_draft(callback: CallbackQuery):
 
     await callback.answer("Отправляю в Gemini…")
 
-    from .ai_editor import preprocess_text, rewrite_news
-
     source_title = item["title"]
     if source_title.startswith(MANUAL_TITLE_PREFIX):
         source_title = source_title[len(MANUAL_TITLE_PREFIX):].strip()
@@ -1450,64 +1546,36 @@ async def moderate_draft_callback(callback: CallbackQuery, bot: Bot):
         )
 
 
-async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: int, allow_yellow=False):
+async def publish_draft_core(bot: Bot, draft_id: int, *, allow_yellow=False):
+    """Публикует черновик в целевой канал. Возвращает (ok, message)."""
     item = await asyncio.to_thread(get_draft, draft_id)
     if not item or item["status"] != "pending":
-        await callback.answer("Черновик уже обработан.", show_alert=True)
-        return
+        return False, "Черновик уже обработан."
 
     if item["is_ad"]:
-        await callback.answer(
-            "🛑 Материал помечен как реклама. "
-            "Если это ошибка — нажми «🔓 Это не реклама», затем опубликуй.",
-            show_alert=True,
-        )
-        return
+        return False, "Материал помечен как реклама."
 
     moderation_status = item["moderation_status"] or "unchecked"
     if item["module"] != "news":
         moderation_status = "green"
     if moderation_status in {"unchecked", "error"}:
-        await callback.answer(
-            "Сначала выполни успешную модерацию кнопкой «Проверить материал».",
-            show_alert=True,
-        )
-        return
+        return False, "Сначала выполни успешную модерацию."
     if moderation_status == "red":
-        await callback.answer(
-            "Публикация заблокирована красным статусом. "
-            "Исправь материал и проверь заново.",
-            show_alert=True,
-        )
-        return
+        return False, "Публикация заблокирована красным статусом."
     if moderation_status == "yellow" and not allow_yellow:
-        await callback.answer(
-            "Нужна ручная проверка. Используй отдельную кнопку подтверждения "
-            "жёлтого статуса.",
-            show_alert=True,
-        )
-        return
+        return False, "Нужна ручная проверка (жёлтый статус)."
     if moderation_status == "green" and allow_yellow:
-        await callback.answer(
-            "У этого материала зелёный статус. Используй обычную публикацию."
-        )
-        return
+        return False, "У этого материала зелёный статус — используй обычную публикацию."
 
     target = settings.news_channel_id if item["module"] == "news" else settings.sports_channel_id
     if not target:
-        await callback.answer("Не задан ID канала в .env", show_alert=True)
-        return
+        return False, "Не задан ID канала в .env"
 
     try:
         if has_draft_media(item):
             caption = make_media_caption(item["title"], item["body"], item["module"])
             if caption is None:
-                await callback.answer(
-                    "Не удалось уместить заголовок, целое предложение и подпись канала "
-                    "в лимит подписи Telegram (1024 символа). Сократи текст.",
-                    show_alert=True,
-                )
-                return
+                return False, "Не удалось уместить заголовок и подпись в лимит Telegram (1024)."
             media, kind = draft_media_input(item)
             try:
                 if kind == "photo":
@@ -1522,18 +1590,10 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
                         supports_streaming=True,
                     )
             except Exception as media_error:
-                print(
-                    f"Не удалось отправить медиа ({kind}): {media_error}. "
-                    f"Публикую текстом."
-                )
+                print(f"Не удалось отправить медиа ({kind}): {media_error}. Публикую текстом.")
                 post_text = format_news(item["title"], item["body"], item["module"])
                 if len(post_text) > 4096:
-                    await callback.answer(
-                        "Медиа не удалось отправить, а текст длиннее 4096 символов. "
-                        "Сократи текст.",
-                        show_alert=True,
-                    )
-                    return
+                    return False, "Медиа не ушло, а текст длиннее 4096."
                 await bot.send_message(
                     chat_id=target, text=post_text,
                     disable_web_page_preview=True, parse_mode="HTML",
@@ -1541,51 +1601,45 @@ async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: in
         else:
             post_text = format_news(item["title"], item["body"], item["module"])
             if len(post_text) > 4096:
-                await callback.answer(
-                    "Текст длиннее лимита Telegram (4096 символов). "
-                    "Сократи его перед публикацией.",
-                    show_alert=True,
-                )
-                return
+                return False, "Текст длиннее лимита Telegram (4096)."
             await bot.send_message(
-                chat_id=target,
-                text=post_text,
-                disable_web_page_preview=True,
-                parse_mode="HTML",
+                chat_id=target, text=post_text,
+                disable_web_page_preview=True, parse_mode="HTML",
             )
 
         published = await asyncio.to_thread(set_status, draft_id, "published")
         if not published:
-            await callback.answer(
-                "Черновик уже был обработан другим действием. Публикация не выполнена.",
-                show_alert=True,
-            )
-            return
-
-        fresh = await asyncio.to_thread(get_draft, draft_id)
-        try:
-            if callback.message.caption is not None:
-                await callback.message.edit_reply_markup(reply_markup=None)
-            else:
-                await callback.message.edit_text(
-                    draft_message(fresh),
-                    reply_markup=None,
-                    disable_web_page_preview=True,
-                    parse_mode="HTML",
-                )
-        except Exception as edit_error:
-            print(f"Не удалось обновить карточку после публикации: {edit_error}")
-            try:
-                await callback.message.edit_reply_markup(reply_markup=None)
-            except Exception:
-                pass
-
-        await callback.answer("Опубликовано")
+            return False, "Черновик уже обработан другим действием."
+        return True, "Опубликовано"
     except Exception as error:
-        await callback.answer(
-            f"Ошибка публикации: {str(error)[:150]}",
-            show_alert=True,
-        )
+        return False, f"Ошибка публикации: {str(error)[:150]}"
+
+
+async def _publish_checked_draft(callback: CallbackQuery, bot: Bot, draft_id: int, allow_yellow=False):
+    ok, message = await publish_draft_core(bot, draft_id, allow_yellow=allow_yellow)
+    if not ok:
+        await callback.answer(message, show_alert=True)
+        return
+
+    fresh = await asyncio.to_thread(get_draft, draft_id)
+    try:
+        if callback.message.caption is not None:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        else:
+            await callback.message.edit_text(
+                draft_message(fresh),
+                reply_markup=None,
+                disable_web_page_preview=True,
+                parse_mode="HTML",
+            )
+    except Exception as edit_error:
+        print(f"Не удалось обновить карточку после публикации: {edit_error}")
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+
+    await callback.answer("Опубликовано")
 
 
 @dp.callback_query(F.data.startswith("approve_yellow:"))
@@ -1703,6 +1757,253 @@ async def reject(callback: CallbackQuery):
     await callback.answer("Отклонено")
 
 
+# ============================================================
+# РУЧНОЕ ДОБАВЛЕНИЕ НОВОСТИ (/add)
+# ============================================================
+
+@dp.message(Command("add"))
+async def add_manual_news_command(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+
+    await state.set_state(ManualNews.waiting_content)
+    await message.answer(
+        "📝 <b>Добавление новости вручную</b>\n\n"
+        "Пришли одним сообщением:\n"
+        "• <b>Текст</b> — первая строка станет заголовком, остальное — телом.\n"
+        "• <b>Фото/видео</b> с подписью или без.\n"
+        "• <b>Пересланное</b> сообщение из канала.\n\n"
+        "Ссылку на источник можно оставить в тексте — бот возьмёт первую как источник.\n"
+        "Если пришлёшь только ссылку без текста — попрошу добавить текст.\n\n"
+        "После получения бот прогонит материал через проверку рекламы и Gemini "
+        "(как при обычном сборе) и покажет карточку с кнопками.\n\n"
+        "Отправь /cancel для отмены.",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(ManualNews.waiting_content, F.text | F.photo | F.video)
+async def add_manual_news_receive(message: Message, state: FSMContext, bot: Bot):
+    if not is_admin(message.from_user.id):
+        return
+
+    text = (message.text or message.caption or "").strip()
+    photo_file_id = None
+    video_file_id = None
+
+    if message.photo:
+        photo_file_id = message.photo[-1].file_id
+    elif message.video:
+        video_file_id = message.video.file_id
+
+    if not text and not photo_file_id and not video_file_id:
+        await message.answer("Пришли текст, фото или видео.")
+        return
+
+    # Проверка: только ссылка без текста
+    urls = re.findall(r"https?://\S+|t\.me/\S+", text)
+    text_without_urls = re.sub(r"https?://\S+|t\.me/\S+", "", text).strip()
+    if urls and not text_without_urls and not photo_file_id and not video_file_id:
+        await message.answer(
+            "Пришла только ссылка. Пришли текст новости вместе со ссылкой — "
+            "я не умею парсить произвольные сайты. Ссылку можно оставить в тексте как источник."
+        )
+        return
+
+    # source_url — первая ссылка
+    source_url = urls[0] if urls else ""
+
+    # Разделяем на title/body
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) >= 2:
+        title = lines[0][:250]
+        body = "\n".join(lines[1:]).strip()[:10000]
+    elif lines:
+        title = lines[0][:250]
+        body = lines[0]
+    else:
+        title = "Публикация без текста — добавь описание"
+        body = title
+
+    await state.clear()
+    progress = await message.answer("⏳ Обрабатываю…")
+
+    media_only = bool(photo_file_id or video_file_id) and not text
+
+    is_ad = False
+    ad_reason = ""
+    if text:
+        is_ad, ad_reason = fast_ad_check(title, body)
+
+    ai_status = "gemini"
+    new_title, new_body = title, body
+
+    if media_only:
+        ai_status = "manual"
+        new_title = "Публикация без текста — добавь описание"
+        new_body = new_title
+    elif is_ad:
+        ai_status = "ad_skipped"
+    else:
+        try:
+            new_title, new_body = await asyncio.to_thread(
+                rewrite_news,
+                title=preprocess_text(title),
+                body=preprocess_text(body[:10000]),
+                category="Новости",
+                source_url=source_url,
+            )
+        except Exception as error:
+            print(f"Gemini не справился для ручной новости: {type(error).__name__}: {str(error)[:200]}")
+            new_title = f"{MANUAL_TITLE_PREFIX} {preprocess_text(title)}"
+            new_body = preprocess_text(body[:3500])
+            ai_status = "manual"
+
+    fingerprint = build_fingerprint(new_title, new_body)
+
+    draft_id = await asyncio.to_thread(
+        add_draft,
+        "news",
+        new_title[:250],
+        new_body[:3500],
+        source_url,
+        "Новости",
+        ai_status=ai_status,
+        content_fingerprint=fingerprint or None,
+    )
+
+    if photo_file_id:
+        await asyncio.to_thread(set_draft_photo, draft_id, photo_file_id)
+    if video_file_id:
+        await asyncio.to_thread(set_draft_video, draft_id, video_file_id)
+    if is_ad:
+        await asyncio.to_thread(set_ad_result, draft_id, True, ad_reason, "fast")
+    if fingerprint:
+        await asyncio.to_thread(mark_fingerprint_seen, fingerprint, sample_title=new_title)
+
+    item = await asyncio.to_thread(get_draft, draft_id)
+
+    await progress.edit_text(
+        "<b>✅ Черновик создан</b>\n\n" + draft_message(item),
+        reply_markup=draft_keyboard(item),
+        disable_web_page_preview=True,
+        parse_mode="HTML",
+    )
+
+
+@dp.message(ManualNews.waiting_content)
+async def add_manual_news_other(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer(
+        "Пришли текст, фото или видео. Голосовые, стикеры, файлы и опросы "
+        "не поддерживаются.\n\nОтправь /cancel для отмены."
+    )
+
+
+# ============================================================
+# ФОНОВЫЕ ЗАДАЧИ
+# ============================================================
+
+async def run_autopublish_cycle(bot):
+    mode = await asyncio.to_thread(autopublish_get_mode)
+    if mode == "off":
+        return 0
+
+    block = await asyncio.to_thread(autopublish_rate_limit_reason)
+    if block:
+        return 0
+
+    candidates = await asyncio.to_thread(list_autopublish_candidates, 10)
+    if not candidates:
+        return 0
+
+    published_now = 0
+    for item in candidates:
+        fresh = await asyncio.to_thread(get_draft, item["id"])
+        if not fresh or fresh["status"] != "pending":
+            continue
+        item = fresh
+
+        decision = await asyncio.to_thread(autopublish_evaluate, item)
+
+        if not decision.publish:
+            await asyncio.to_thread(autopublish_log_decision, item, decision, "skipped")
+            if decision.permanent:
+                await asyncio.to_thread(mark_autopublish_checked, item["id"])
+            continue
+
+        if mode == "dry":
+            await asyncio.to_thread(
+                autopublish_log_decision, item, decision, "would_publish"
+            )
+            await asyncio.to_thread(mark_autopublish_checked, item["id"])
+            try:
+                await bot.send_message(
+                    chat_id=settings.admin_user_id,
+                    text=(
+                        f"🧪 <b>DRY-RUN:</b> авто-публикация #{item['id']}\n"
+                        f"<b>{escape(item['title'][:150])}</b>\n"
+                        f"<i>{escape(decision.reason[:300])}</i>"
+                    ),
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+            except Exception as err:
+                print(f"Не удалось отправить dry-run уведомление: {err}")
+            continue
+
+        ok, message = await publish_draft_core(bot, item["id"])
+        outcome = "published" if ok else "skipped"
+        await asyncio.to_thread(autopublish_log_decision, item, decision, outcome)
+        await asyncio.to_thread(mark_autopublish_checked, item["id"])
+
+        if ok:
+            published_now += 1
+            try:
+                await bot.send_message(
+                    chat_id=settings.admin_user_id,
+                    text=(
+                        f"🤖 <b>Автоопубликовано:</b> #{item['id']}\n"
+                        f"<b>{escape(item['title'][:200])}</b>\n"
+                        f"<i>{escape(decision.reason[:300])}</i>"
+                    ),
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+            except Exception as err:
+                print(f"Не удалось отправить уведомление об автопубликации: {err}")
+            break
+        else:
+            try:
+                await bot.send_message(
+                    chat_id=settings.admin_user_id,
+                    text=(
+                        f"⚠️ <b>Авто-публикация #{item['id']} не удалась:</b> "
+                        f"{escape(message)}"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+    return published_now
+
+
+async def automatic_autopublish(bot):
+    print("Автопубликатор запущен (режим читается из БД).")
+    while True:
+        try:
+            mode = await asyncio.to_thread(autopublish_get_mode)
+            if mode != "off":
+                count = await run_autopublish_cycle(bot)
+                if count:
+                    print(f"Автопубликация: опубликовано {count}")
+        except Exception as error:
+            print(f"Ошибка автопубликации: {error}")
+        await asyncio.sleep(AUTOPUBLISH_INTERVAL)
+
+
 async def run_bot():
     if not settings.bot_token:
         raise RuntimeError("Не задан BOT_TOKEN в файле .env")
@@ -1711,6 +2012,7 @@ async def run_bot():
 
     bot = Bot(settings.bot_token)
     monitor_task = None
+    autopublish_task = None
 
     try:
         for attempt in range(1, 6):
@@ -1722,10 +2024,12 @@ async def run_bot():
                         [
                             BotCommand(command="start", description="Запустить MediaHub"),
                             BotCommand(command="help", description="Список команд и помощь"),
+                            BotCommand(command="add", description="Добавить новость вручную"),
                             BotCommand(command="queue", description="Показать очередь новостей"),
                             BotCommand(command="published", description="Последние опубликованные/отклонённые"),
                             BotCommand(command="stats", description="Статистика за день"),
                             BotCommand(command="collect", description="Собрать новости сейчас"),
+                            BotCommand(command="autopublish", description="Режим автопубликации"),
                             BotCommand(command="audience", description="Собрать аудиторию канала в CSV"),
                             BotCommand(command="cancel", description="Отменить текущее действие"),
                         ],
@@ -1746,12 +2050,14 @@ async def run_bot():
                 await asyncio.sleep(wait_seconds)
 
         monitor_task = asyncio.create_task(automatic_monitor(bot))
+        autopublish_task = asyncio.create_task(automatic_autopublish(bot))
         await dp.start_polling(bot)
     finally:
-        if monitor_task is not None:
-            monitor_task.cancel()
-            try:
-                await monitor_task
-            except asyncio.CancelledError:
-                pass
+        for task in (monitor_task, autopublish_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         await bot.session.close()
