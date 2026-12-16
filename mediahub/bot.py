@@ -13,6 +13,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
     BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -1598,16 +1600,27 @@ async def run_bot():
     try:
         for attempt in range(1, 6):
             try:
-                await bot.set_my_commands([
-                    BotCommand(command="start", description="Запустить MediaHub"),
-                    BotCommand(command="help", description="Список команд и помощь"),
-                    BotCommand(command="queue", description="Показать очередь новостей"),
-                    BotCommand(command="published", description="Последние опубликованные/отклонённые"),
-                    BotCommand(command="stats", description="Статистика за день"),
-                    BotCommand(command="collect", description="Собрать новости сейчас"),
-                    BotCommand(command="audience", description="Собрать аудиторию канала в CSV"),
-                    BotCommand(command="cancel", description="Отменить текущее действие"),
-                ])
+                # 1. Для всех по умолчанию — пустое меню команд.
+                await bot.delete_my_commands(scope=BotCommandScopeDefault())
+
+                # 2. Полный список — только для админа.
+                try:
+                    await bot.set_my_commands(
+                        [
+                            BotCommand(command="start", description="Запустить MediaHub"),
+                            BotCommand(command="help", description="Список команд и помощь"),
+                            BotCommand(command="queue", description="Показать очередь новостей"),
+                            BotCommand(command="published", description="Последние опубликованные/отклонённые"),
+                            BotCommand(command="stats", description="Статистика за день"),
+                            BotCommand(command="collect", description="Собрать новости сейчас"),
+                            BotCommand(command="audience", description="Собрать аудиторию канала в CSV"),
+                            BotCommand(command="cancel", description="Отменить текущее действие"),
+                        ],
+                        scope=BotCommandScopeChat(chat_id=settings.admin_user_id),
+                    )
+                except Exception as error:
+                    print(f"Не удалось установить меню команд для админа: {error}")
+
                 break
             except TelegramNetworkError as error:
                 if attempt == 5:
