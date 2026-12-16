@@ -4,6 +4,7 @@ from pathlib import Path
 
 from telethon import TelegramClient
 
+from .ad_detector import fast_ad_check
 from .ai_editor import preprocess_text, rewrite_news
 from .config import settings
 from .db import (
@@ -11,6 +12,7 @@ from .db import (
     fingerprint_seen,
     mark_fingerprint_seen,
     mark_url_seen,
+    set_ad_result,
     url_seen,
 )
 from .news import build_fingerprint, normalize_url
@@ -133,62 +135,90 @@ async def collect_telegram_news():
                                 f"{type(error).__name__}: {str(error)[:200]}"
                             )
 
+                    is_ad, ad_reason = fast_ad_check(original_title, original_body)
+
                     try:
-                        if not media_only_post:
-                            try:
-                                new_title, new_body = await asyncio.to_thread(
-                                    rewrite_news,
-                                    title=original_title,
-                                    body=original_body[:10000],
-                                    category=category,
-                                    source_url=raw_url,
-                                )
-                                ai_status = "gemini"
-                            except Exception as error:
-                                print(
-                                    f"ИИ-редактура не выполнена для {raw_url}: "
-                                    f"{type(error).__name__}: {str(error)[:200]}"
-                                )
-                                new_title = (
-                                    f"⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА: "
-                                    f"{preprocess_text(original_title)}"
-                                )
-                                new_body = preprocess_text(original_body[:3500])
-                                ai_status = "manual"
-                        else:
-                            new_title = original_title
-                            new_body = original_body[:3500]
-                            ai_status = "manual"
-
-                        final_fingerprint = build_fingerprint(new_title, new_body) or fingerprint
-                        if fingerprint_seen(final_fingerprint):
-                            mark_url_seen(raw_url)
+                        if is_ad:
+                            draft_id = await asyncio.to_thread(
+                                add_draft,
+                                "news",
+                                original_title[:250],
+                                original_body[:3500],
+                                raw_url,
+                                category,
+                                ai_status="ad_skipped",
+                                content_fingerprint=fingerprint,
+                                photo_path=photo_path,
+                                video_path=video_path,
+                            )
+                            await asyncio.to_thread(
+                                set_ad_result, draft_id, True, ad_reason, "fast"
+                            )
+                            await asyncio.to_thread(mark_url_seen, raw_url)
                             if norm_url and norm_url != raw_url:
-                                mark_url_seen(norm_url)
-                            continue
+                                await asyncio.to_thread(mark_url_seen, norm_url)
+                            await asyncio.to_thread(
+                                mark_fingerprint_seen,
+                                fingerprint,
+                                sample_title=original_title,
+                            )
+                            created += 1
+                        else:
+                            if not media_only_post:
+                                try:
+                                    new_title, new_body = await asyncio.to_thread(
+                                        rewrite_news,
+                                        title=original_title,
+                                        body=original_body[:10000],
+                                        category=category,
+                                        source_url=raw_url,
+                                    )
+                                    ai_status = "gemini"
+                                except Exception as error:
+                                    print(
+                                        f"ИИ-редактура не выполнена для {raw_url}: "
+                                        f"{type(error).__name__}: {str(error)[:200]}"
+                                    )
+                                    new_title = (
+                                        f"⚠️ НУЖНА РУЧНАЯ РЕДАКТУРА: "
+                                        f"{preprocess_text(original_title)}"
+                                    )
+                                    new_body = preprocess_text(original_body[:3500])
+                                    ai_status = "manual"
+                            else:
+                                new_title = original_title
+                                new_body = original_body[:3500]
+                                ai_status = "manual"
 
-                        await asyncio.to_thread(
-                            add_draft,
-                            "news",
-                            new_title[:250],
-                            new_body[:3500],
-                            raw_url,
-                            category,
-                            ai_status=ai_status,
-                            content_fingerprint=final_fingerprint,
-                            photo_path=photo_path,
-                            video_path=video_path,
-                        )
+                            final_fingerprint = build_fingerprint(new_title, new_body) or fingerprint
+                            if fingerprint_seen(final_fingerprint):
+                                mark_url_seen(raw_url)
+                                if norm_url and norm_url != raw_url:
+                                    mark_url_seen(norm_url)
+                                continue
 
-                        await asyncio.to_thread(mark_url_seen, raw_url)
-                        if norm_url and norm_url != raw_url:
-                            await asyncio.to_thread(mark_url_seen, norm_url)
-                        await asyncio.to_thread(
-                            mark_fingerprint_seen,
-                            final_fingerprint,
-                            sample_title=new_title,
-                        )
-                        created += 1
+                            await asyncio.to_thread(
+                                add_draft,
+                                "news",
+                                new_title[:250],
+                                new_body[:3500],
+                                raw_url,
+                                category,
+                                ai_status=ai_status,
+                                content_fingerprint=final_fingerprint,
+                                photo_path=photo_path,
+                                video_path=video_path,
+                            )
+
+                            await asyncio.to_thread(mark_url_seen, raw_url)
+                            if norm_url and norm_url != raw_url:
+                                await asyncio.to_thread(mark_url_seen, norm_url)
+                            await asyncio.to_thread(
+                                mark_fingerprint_seen,
+                                final_fingerprint,
+                                sample_title=new_title,
+                            )
+                            created += 1
                     finally:
                         still_referenced = False
                         try:
