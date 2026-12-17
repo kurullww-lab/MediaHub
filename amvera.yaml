@@ -1,7 +1,7 @@
 meta:
   environment: python
   toolchain:
-    name: uv-pip
+    name: pip
     version: "3.11"
 build:
   requirementsPath: requirements.txt
