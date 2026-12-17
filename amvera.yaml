@@ -1,0 +1,16 @@
+meta:
+  environment: python
+  toolchain:
+    name: pip
+    version: "3.11"
+build:
+  requirementsPath: requirements.txt
+  useCache: true
+run:
+  scriptName: auth_telegram.py
+  command: null
+  persistenceMount: /data
+  containerPort: "80"
+  russianTrustedCa: false
+  singleton: true
+  zeroDowntime: false
