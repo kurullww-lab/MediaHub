@@ -14,7 +14,3 @@ run:
   russianTrustedCa: false
   singleton: true
   zeroDowntime: false
-DATABASE_PATH=/data/mediahub.sqlite3
-TELEGRAM_SESSION_PATH=/data/telegram_reader
-RSS_SOURCES_PATH=/data/rss_sources.json
-MATCHES_CSV_PATH=/data/matches_example.csv
