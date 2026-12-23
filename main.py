@@ -1,6 +1,9 @@
 import asyncio
 import logging
+import os
 import sys
+
+from aiohttp import web
 
 from mediahub.bot import run_bot
 from mediahub.config import settings
@@ -29,6 +32,23 @@ def _validate_startup_config() -> None:
         )
 
 
+async def _health_handler(request: web.Request) -> web.Response:
+    return web.Response(text="ok")
+
+
+async def _start_health_server() -> web.AppRunner:
+    port = int(os.getenv("PORT", "80"))
+    app = web.Application()
+    app.router.add_get("/", _health_handler)
+    app.router.add_get("/health", _health_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info("Healthcheck server started on 0.0.0.0:%s", port)
+    return runner
+
+
 async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -37,7 +57,12 @@ async def main() -> None:
 
     _validate_startup_config()
     init_db()
-    await run_bot()
+
+    health_runner = await _start_health_server()
+    try:
+        await run_bot()
+    finally:
+        await health_runner.cleanup()
 
 
 if __name__ == "__main__":
