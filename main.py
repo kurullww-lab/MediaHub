@@ -5,6 +5,11 @@ from mediahub.bot import run_bot
 from mediahub.config import settings
 from mediahub.db import init_db
 
+import os
+print("ADMIN_USER_ID =", repr(os.getenv("ADMIN_USER_ID")))
+print("BOT_TOKEN =", repr(os.getenv("BOT_TOKEN")))
+print("NEWS_CHANNEL_ID =", repr(os.getenv("NEWS_CHANNEL_ID")))
+
 
 def _validate_startup_config():
     if not settings.bot_token:
