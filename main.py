@@ -1,28 +1,40 @@
 import asyncio
 import logging
+import sys
 
 from mediahub.bot import run_bot
 from mediahub.config import settings
 from mediahub.db import init_db
 
-import os
-print("ADMIN_USER_ID =", repr(os.getenv("ADMIN_USER_ID")))
-print("BOT_TOKEN =", repr(os.getenv("BOT_TOKEN")))
-print("NEWS_CHANNEL_ID =", repr(os.getenv("NEWS_CHANNEL_ID")))
+logger = logging.getLogger(__name__)
 
 
-def _validate_startup_config():
+def _validate_startup_config() -> None:
+    missing = []
+
     if not settings.bot_token:
-        raise RuntimeError("Не задан BOT_TOKEN в файле .env")
+        missing.append("BOT_TOKEN (или TELEGRAM_BOT_TOKEN)")
+
     if not settings.admin_user_id:
-        raise RuntimeError("Не задан ADMIN_USER_ID в файле .env")
+        missing.append("ADMIN_USER_ID")
+
+    if missing:
+        raise RuntimeError(
+            "Не заданы обязательные переменные окружения: " + ", ".join(missing)
+        )
+
+    if not settings.news_channel_id:
+        logger.warning(
+            "NEWS_CHANNEL_ID не задан — публикация в канал работать не будет"
+        )
 
 
-async def main():
+async def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+
     _validate_startup_config()
     init_db()
     await run_bot()
@@ -33,3 +45,6 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         print("Остановка MediaHub по сигналу пользователя.")
+    except Exception:
+        logger.exception("Критическая ошибка запуска MediaHub")
+        sys.exit(1)
